@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const vips = @import("vips.zig");
 const config_mod = @import("config.zig");
 const processor = @import("processor.zig");
@@ -8,6 +9,20 @@ const db = @import("db.zig");
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
+
+    var args_it = init.minimal.args.iterate();
+    _ = args_it.next();
+    while (args_it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-v")) {
+            var stdout_buf: [256]u8 = undefined;
+            var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buf);
+            try stdout_writer.interface.print("tmunot {s}\n", .{build_options.version});
+            try stdout_writer.interface.flush();
+            return;
+        }
+    }
+
+    std.debug.print("Starting tmunot {s}\n", .{build_options.version});
 
     if (vips.vips_init("tmunot") != 0) {
         std.debug.print("Failed to initialize libvips\n", .{});
