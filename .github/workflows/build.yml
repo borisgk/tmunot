@@ -1,0 +1,76 @@
+name: Build & Release (Linux ARM64)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-linux-arm64:
+    name: Linux ARM64 (static musl)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run unit tests
+        run: zig build test --summary all
+
+      - name: Build static ARM64 release binary
+        run: zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe -Dcpu=baseline
+
+      - name: Verify binary & resolve version
+        id: verify
+        run: |
+          set -euo pipefail
+          FILE_INFO="$(file zig-out/bin/tmunot)"
+          echo "$FILE_INFO"
+          echo "$FILE_INFO" | grep -q "ARM aarch64"
+          echo "$FILE_INFO" | grep -q "statically linked"
+          VERSION="$(./zig-out/bin/tmunot --version | awk '{print $2}')"
+          echo "Built version: $VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Package release archive
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.verify.outputs.version }}"
+          mkdir -p dist
+          tar -C zig-out/bin -czf "dist/tmunot-linux-arm64.tar.gz" tmunot
+          cp "dist/tmunot-linux-arm64.tar.gz" "dist/tmunot-${VERSION}-linux-arm64.tar.gz"
+          (cd dist && sha256sum tmunot-linux-arm64.tar.gz "tmunot-${VERSION}-linux-arm64.tar.gz" > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tmunot-linux-arm64-${{ steps.verify.outputs.version }}
+          path: dist/*
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.verify.outputs.version }}
+          name: tmunot ${{ steps.verify.outputs.version }}
+          files: dist/*
+          make_latest: true
+          generate_release_notes: true
