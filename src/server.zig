@@ -105,11 +105,11 @@ pub fn htmlEscape(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
 }
 
 pub fn startServer(io: std.Io, auth_ctx: *auth.AuthContext, config: config_mod.Config) !void {
-    const address = try std.Io.net.IpAddress.parseLiteral("0.0.0.0:3001");
+    const address = try std.Io.net.IpAddress.parseLiteral(config.listen_addr);
     var listener = try std.Io.net.IpAddress.listen(&address, io, .{ .reuse_address = true });
     defer listener.deinit(io);
 
-    std.debug.print("Starting web server on http://localhost:3001\n", .{});
+    std.debug.print("Starting web server on http://{s}\n", .{config.listen_addr});
 
     var connection_group = std.Io.Group.init;
     defer connection_group.cancel(io);
@@ -535,17 +535,20 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
             try req.respond("Unauthorized", .{ .status = .unauthorized });
             return;
         }
-        try server_profile.handleProfileApi(req, io, req_alloc, auth_ctx, username.?, target);
+        try server_profile.handleProfileApi(req, io, req_alloc, auth_ctx, config, username.?, target);
         return;
     }
 
     if (req.head.method == .POST and std.mem.eql(u8, target, "/login")) {
-        try server_auth.handleLogin(req, auth_ctx, req_alloc, cookie_csrf);
+        try server_auth.handleLogin(req, auth_ctx, req_alloc, cookie_csrf, config.secure_cookies);
         return;
     }
 
     if (req.head.method == .POST and std.mem.eql(u8, target, "/logout")) {
-        const cookie = "token=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0";
+        const cookie: []const u8 = if (config.secure_cookies)
+            "token=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0"
+        else
+            "token=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0";
         try req.respond("", .{
             .status = .ok,
             .extra_headers = &.{

@@ -261,7 +261,7 @@ pub fn serveStaticFile(allocator: std.mem.Allocator, req: *std.http.Server.Reque
             try req.respond("Bad Request", .{ .status = .bad_request });
             return true;
         }
-        const file_path = try std.fmt.allocPrint(alloc, "data/avatars/{s}", .{ safe_filename });
+        const file_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ config.avatars_dir, safe_filename });
         
         var file = std.Io.Dir.cwd().openFile(io, file_path, .{}) catch {
             try req.respond("Not Found", .{ .status = .not_found });

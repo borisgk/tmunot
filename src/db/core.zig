@@ -1,352 +1,567 @@
 const std = @import("std");
-const photos = @import("photos.zig");
+const zembed = @import("zembed");
+const photos_mod = @import("photos.zig");
+const albums_mod = @import("albums.zig");
 
-pub const sqlite3 = opaque {};
-pub const sqlite3_stmt = opaque {};
+pub const COL_PHOTOS: u16 = 1;
+pub const COL_PHOTO_EXIF: u16 = 2;
+pub const COL_VIDEO_META: u16 = 3;
+pub const COL_ALBUMS: u16 = 4;
+pub const COL_ALBUM_PHOTOS: u16 = 5;
 
-pub const SQLITE_OK: c_int = 0;
-pub const SQLITE_ROW: c_int = 100;
-pub const SQLITE_DONE: c_int = 101;
-pub const SQLITE_NULL: c_int = 5;
+const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
 
-pub const SQLITE_OPEN_READONLY: c_int = 0x00000001;
-pub const SQLITE_OPEN_READWRITE: c_int = 0x00000002;
-pub const SQLITE_OPEN_CREATE: c_int = 0x00000004;
-pub const SQLITE_OPEN_FULLMUTEX: c_int = 0x00010000;
+pub const AlbumPhotoKeyPayload = struct {
+    album_uuid: []const u8,
+    photo_uuid: []const u8,
+};
 
-pub const SQLITE_TRANSIENT = @as(?*anyopaque, @ptrFromInt(@as(usize, @bitCast(@as(isize, -1)))));
+const UserSnapshot = struct {
+    version: u32 = 1,
+    photos: []const photos_mod.PhotoRecord = &.{},
+    photo_exif: []const photos_mod.PhotoExifRecord = &.{},
+    video_metadata: []const photos_mod.VideoMetadataRecord = &.{},
+    albums: []const albums_mod.StoredAlbumRecord = &.{},
+    album_photos: []const albums_mod.AlbumPhotoRecord = &.{},
+};
 
-pub extern "c" fn sqlite3_open_v2(
-    filename: [*c]const u8,
-    ppDb: *?*sqlite3,
-    flags: c_int,
-    zVfs: [*c]const u8,
-) c_int;
+pub const UserStore = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    username: []u8,
+    snapshot_path: []u8,
+    wal_path: []u8,
+    engine: zembed.Engine,
 
-pub extern "c" fn sqlite3_close(db: ?*sqlite3) c_int;
+    photos: zembed.Table(photos_mod.PhotoRecord, .{ .primary_key = "uuid", .auto_increment = false }),
+    photo_exif: zembed.Table(photos_mod.PhotoExifRecord, .{ .primary_key = "uuid", .auto_increment = false }),
+    video_metadata: zembed.Table(photos_mod.VideoMetadataRecord, .{ .primary_key = "uuid", .auto_increment = false }),
+    albums: zembed.Table(albums_mod.StoredAlbumRecord, .{ .primary_key = "uuid", .auto_increment = false }),
+    album_photos: zembed.Table(albums_mod.StoredAlbumPhoto, .{ .primary_key = "key", .auto_increment = false }),
 
-pub extern "c" fn sqlite3_exec(
-    db: ?*sqlite3,
-    sql: [*c]const u8,
-    callback: ?*const fn (?*anyopaque, c_int, [*c][*c]u8, [*c][*c]u8) callconv(.c) c_int,
-    arg: ?*anyopaque,
-    errmsg: *[*c]u8,
-) c_int;
+    // Secondary in-memory indexes for O(1) album counts, album photo lists, and photo delete cascades.
+    album_to_photos: std.StringHashMap(std.StringHashMap(void)),
+    photo_to_albums: std.StringHashMap(std.StringHashMap(void)),
 
-pub extern "c" fn sqlite3_free(ptr: ?*anyopaque) void;
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, db_dir: []const u8, username: []const u8) !*UserStore {
+        const username_dup = try allocator.dupe(u8, username);
+        errdefer allocator.free(username_dup);
 
-pub extern "c" fn sqlite3_prepare_v2(
-    db: ?*sqlite3,
-    zSql: [*c]const u8,
-    nByte: c_int,
-    ppStmt: *?*sqlite3_stmt,
-    pzTail: ?*[*c]const u8,
-) c_int;
+        const snapshot_path = try std.fmt.allocPrint(allocator, "{s}/{s}.snap.json", .{ db_dir, username });
+        errdefer allocator.free(snapshot_path);
 
-pub extern "c" fn sqlite3_finalize(pStmt: ?*sqlite3_stmt) c_int;
+        const wal_path = try std.fmt.allocPrint(allocator, "{s}/{s}.wal", .{ db_dir, username });
+        errdefer allocator.free(wal_path);
 
-pub extern "c" fn sqlite3_step(pStmt: ?*sqlite3_stmt) c_int;
+        const store = try allocator.create(UserStore);
+        errdefer allocator.destroy(store);
 
-pub extern "c" fn sqlite3_errmsg(db: ?*sqlite3) [*c]const u8;
+        store.* = .{
+            .allocator = allocator,
+            .io = io,
+            .username = username_dup,
+            .snapshot_path = snapshot_path,
+            .wal_path = wal_path,
+            .engine = zembed.Engine.init(allocator, io, .{
+                .snapshot_path = snapshot_path,
+                .wal_path = wal_path,
+                .max_wal_records = 500,
+                .max_wal_bytes = 512 * 1024,
+                .durability = .deferred_sync,
+            }),
+            .photos = zembed.Table(photos_mod.PhotoRecord, .{ .primary_key = "uuid", .auto_increment = false }).init(allocator),
+            .photo_exif = zembed.Table(photos_mod.PhotoExifRecord, .{ .primary_key = "uuid", .auto_increment = false }).init(allocator),
+            .video_metadata = zembed.Table(photos_mod.VideoMetadataRecord, .{ .primary_key = "uuid", .auto_increment = false }).init(allocator),
+            .albums = zembed.Table(albums_mod.StoredAlbumRecord, .{ .primary_key = "uuid", .auto_increment = false }).init(allocator),
+            .album_photos = zembed.Table(albums_mod.StoredAlbumPhoto, .{ .primary_key = "key", .auto_increment = false }).init(allocator),
+            .album_to_photos = std.StringHashMap(std.StringHashMap(void)).init(allocator),
+            .photo_to_albums = std.StringHashMap(std.StringHashMap(void)).init(allocator),
+        };
+        errdefer store.deinitTablesOnly();
 
-pub extern "c" fn sqlite3_bind_text(
-    pStmt: ?*sqlite3_stmt,
-    idx: c_int,
-    value: [*c]const u8,
-    nBytes: c_int,
-    destructor: ?*anyopaque,
-) c_int;
+        try store.loadFromDisk();
+        return store;
+    }
 
-pub extern "c" fn sqlite3_bind_null(pStmt: ?*sqlite3_stmt, idx: c_int) c_int;
+    fn deinitSecondaryIndex(allocator: std.mem.Allocator, index: *std.StringHashMap(std.StringHashMap(void))) void {
+        var outer_it = index.iterator();
+        while (outer_it.next()) |outer_entry| {
+            var inner_it = outer_entry.value_ptr.keyIterator();
+            while (inner_it.next()) |inner_key| {
+                allocator.free(inner_key.*);
+            }
+            outer_entry.value_ptr.deinit();
+            allocator.free(outer_entry.key_ptr.*);
+        }
+        index.deinit();
+    }
 
-pub extern "c" fn sqlite3_bind_int(pStmt: ?*sqlite3_stmt, idx: c_int, value: c_int) c_int;
+    fn deinitTablesOnly(self: *UserStore) void {
+        deinitSecondaryIndex(self.allocator, &self.album_to_photos);
+        deinitSecondaryIndex(self.allocator, &self.photo_to_albums);
+        self.album_photos.deinit();
+        self.albums.deinit();
+        self.video_metadata.deinit();
+        self.photo_exif.deinit();
+        self.photos.deinit();
+    }
 
-pub extern "c" fn sqlite3_column_text(pStmt: ?*sqlite3_stmt, iCol: c_int) [*c]const u8;
+    pub fn deinit(self: *UserStore, flush_on_close: bool) void {
+        if (flush_on_close) {
+            self.engine.writeLock();
+            if (self.engine.wal) |*w| {
+                if (w.uncompacted_records > 0) {
+                    self.flushSnapshotLocked() catch |err| {
+                        std.debug.print("Failed to flush snapshot for user '{s}': {}\n", .{ self.username, err });
+                    };
+                }
+            }
+            self.engine.writeUnlock();
+        }
 
-pub extern "c" fn sqlite3_column_bytes(pStmt: ?*sqlite3_stmt, iCol: c_int) c_int;
+        self.deinitTablesOnly();
+        const alloc = self.allocator;
+        alloc.free(self.username);
+        alloc.free(self.snapshot_path);
+        alloc.free(self.wal_path);
+        alloc.destroy(self);
+    }
 
-pub extern "c" fn sqlite3_column_int(pStmt: ?*sqlite3_stmt, iCol: c_int) c_int;
+    fn addIndexEdge(
+        allocator: std.mem.Allocator,
+        index: *std.StringHashMap(std.StringHashMap(void)),
+        outer_key: []const u8,
+        inner_key: []const u8,
+    ) !void {
+        if (index.getPtr(outer_key)) |inner_map| {
+            if (!inner_map.contains(inner_key)) {
+                const inner_dup = try allocator.dupe(u8, inner_key);
+                errdefer allocator.free(inner_dup);
+                try inner_map.put(inner_dup, {});
+            }
+        } else {
+            const outer_dup = try allocator.dupe(u8, outer_key);
+            errdefer allocator.free(outer_dup);
 
-pub extern "c" fn sqlite3_column_type(pStmt: ?*sqlite3_stmt, iCol: c_int) c_int;
+            var inner_map = std.StringHashMap(void).init(allocator);
+            errdefer {
+                var it = inner_map.keyIterator();
+                while (it.next()) |k| allocator.free(k.*);
+                inner_map.deinit();
+            }
 
-pub extern "c" fn sqlite3_busy_timeout(db: ?*sqlite3, ms: c_int) c_int;
+            const inner_dup = try allocator.dupe(u8, inner_key);
+            errdefer allocator.free(inner_dup);
+            try inner_map.put(inner_dup, {});
+            try index.put(outer_dup, inner_map);
+        }
+    }
 
-pub var db_mutex = std.Io.Mutex.init;
-pub var user_dbs: std.StringHashMap(*sqlite3) = undefined;
+    fn removeIndexEdge(
+        allocator: std.mem.Allocator,
+        index: *std.StringHashMap(std.StringHashMap(void)),
+        outer_key: []const u8,
+        inner_key: []const u8,
+    ) void {
+        if (index.getPtr(outer_key)) |inner_map| {
+            if (inner_map.fetchRemove(inner_key)) |removed| {
+                allocator.free(removed.key);
+            }
+            if (inner_map.count() == 0) {
+                if (index.fetchRemove(outer_key)) |outer_removed| {
+                    var m = outer_removed.value;
+                    m.deinit();
+                    allocator.free(outer_removed.key);
+                }
+            }
+        }
+    }
+
+    fn indexAlbumPhoto(self: *UserStore, album_uuid: []const u8, photo_uuid: []const u8) !void {
+        try addIndexEdge(self.allocator, &self.album_to_photos, album_uuid, photo_uuid);
+        errdefer removeIndexEdge(self.allocator, &self.album_to_photos, album_uuid, photo_uuid);
+        try addIndexEdge(self.allocator, &self.photo_to_albums, photo_uuid, album_uuid);
+    }
+
+    fn unindexAlbumPhoto(self: *UserStore, album_uuid: []const u8, photo_uuid: []const u8) void {
+        removeIndexEdge(self.allocator, &self.album_to_photos, album_uuid, photo_uuid);
+        removeIndexEdge(self.allocator, &self.photo_to_albums, photo_uuid, album_uuid);
+    }
+
+    fn removeAllLinksForPhoto(self: *UserStore, photo_uuid: []const u8) void {
+        if (self.photo_to_albums.fetchRemove(photo_uuid)) |removed| {
+            var album_set = removed.value;
+            defer {
+                var it = album_set.keyIterator();
+                while (it.next()) |k| self.allocator.free(k.*);
+                album_set.deinit();
+                self.allocator.free(removed.key);
+            }
+
+            var key_buf: [128]u8 = undefined;
+            var it = album_set.keyIterator();
+            while (it.next()) |album_key_ptr| {
+                const album_uuid = album_key_ptr.*;
+                removeIndexEdge(self.allocator, &self.album_to_photos, album_uuid, photo_uuid);
+
+                if (std.fmt.bufPrint(&key_buf, "{s}:{s}", .{ album_uuid, photo_uuid })) |composite| {
+                    _ = self.album_photos.delete(composite);
+                } else |_| {
+                    if (std.fmt.allocPrint(self.allocator, "{s}:{s}", .{ album_uuid, photo_uuid })) |composite| {
+                        defer self.allocator.free(composite);
+                        _ = self.album_photos.delete(composite);
+                    } else |_| {}
+                }
+            }
+        }
+    }
+
+    fn removeAllLinksForAlbum(self: *UserStore, album_uuid: []const u8) void {
+        if (self.album_to_photos.fetchRemove(album_uuid)) |removed| {
+            var photo_set = removed.value;
+            defer {
+                var it = photo_set.keyIterator();
+                while (it.next()) |k| self.allocator.free(k.*);
+                photo_set.deinit();
+                self.allocator.free(removed.key);
+            }
+
+            var key_buf: [128]u8 = undefined;
+            var it = photo_set.keyIterator();
+            while (it.next()) |photo_key_ptr| {
+                const photo_uuid = photo_key_ptr.*;
+                removeIndexEdge(self.allocator, &self.photo_to_albums, photo_uuid, album_uuid);
+
+                if (std.fmt.bufPrint(&key_buf, "{s}:{s}", .{ album_uuid, photo_uuid })) |composite| {
+                    _ = self.album_photos.delete(composite);
+                } else |_| {
+                    if (std.fmt.allocPrint(self.allocator, "{s}:{s}", .{ album_uuid, photo_uuid })) |composite| {
+                        defer self.allocator.free(composite);
+                        _ = self.album_photos.delete(composite);
+                    } else |_| {}
+                }
+            }
+        }
+    }
+
+    fn loadFromDisk(self: *UserStore) !void {
+        if (try self.engine.loadSnapshot(MAX_SNAPSHOT_BYTES)) |snap_bytes| {
+            defer self.allocator.free(snap_bytes);
+
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+
+            const parsed = try std.json.parseFromSlice(UserSnapshot, a, snap_bytes, .{
+                .ignore_unknown_fields = true,
+            });
+
+            for (parsed.value.photos) |p| {
+                _ = try self.photos.insert(p);
+            }
+            for (parsed.value.photo_exif) |e| {
+                _ = try self.photo_exif.insert(e);
+            }
+            for (parsed.value.video_metadata) |v| {
+                _ = try self.video_metadata.insert(v);
+            }
+            for (parsed.value.albums) |alb| {
+                _ = try self.albums.insert(alb);
+            }
+            for (parsed.value.album_photos) |ap| {
+                const key = try std.fmt.allocPrint(a, "{s}:{s}", .{ ap.album_uuid, ap.photo_uuid });
+                _ = try self.album_photos.insert(.{
+                    .key = key,
+                    .album_uuid = ap.album_uuid,
+                    .photo_uuid = ap.photo_uuid,
+                    .added_at = ap.added_at,
+                });
+                try self.indexAlbumPhoto(ap.album_uuid, ap.photo_uuid);
+            }
+        }
+
+        const replayed = try zembed.WalReader.replay(self.allocator, self.io, self.wal_path, self, applyWalRecord);
+        if (self.engine.wal) |*w| {
+            w.uncompacted_records = replayed;
+        }
+        if (self.engine.shouldCompact()) {
+            try self.flushSnapshotLocked();
+        }
+    }
+
+    pub fn applyWalRecord(self: *UserStore, rec: zembed.WalRecord) !void {
+        switch (rec.collection_id) {
+            COL_PHOTOS => switch (rec.opcode) {
+                .insert, .update => {
+                    var arena = std.heap.ArenaAllocator.init(self.allocator);
+                    defer arena.deinit();
+                    const parsed = try std.json.parseFromSlice(photos_mod.PhotoRecord, arena.allocator(), rec.payload, .{
+                        .ignore_unknown_fields = true,
+                    });
+                    _ = try self.photos.insert(parsed.value);
+                },
+                .delete => {
+                    const photo_uuid = rec.payload;
+                    _ = self.photos.delete(photo_uuid);
+                    _ = self.photo_exif.delete(photo_uuid);
+                    _ = self.video_metadata.delete(photo_uuid);
+                    self.removeAllLinksForPhoto(photo_uuid);
+
+                    // Cascade ON DELETE SET NULL for album cover_photo_uuid
+                    var album_it = self.albums.valueIterator();
+                    while (album_it.next()) |album_ptr| {
+                        if (album_ptr.cover_photo_uuid) |cover| {
+                            if (std.mem.eql(u8, cover, photo_uuid)) {
+                                self.allocator.free(cover);
+                                album_ptr.cover_photo_uuid = null;
+                            }
+                        }
+                    }
+                },
+                else => {},
+            },
+            COL_PHOTO_EXIF => switch (rec.opcode) {
+                .insert, .update => {
+                    var arena = std.heap.ArenaAllocator.init(self.allocator);
+                    defer arena.deinit();
+                    const parsed = try std.json.parseFromSlice(photos_mod.PhotoExifRecord, arena.allocator(), rec.payload, .{
+                        .ignore_unknown_fields = true,
+                    });
+                    _ = try self.photo_exif.insert(parsed.value);
+                },
+                .delete => {
+                    _ = self.photo_exif.delete(rec.payload);
+                },
+                else => {},
+            },
+            COL_VIDEO_META => switch (rec.opcode) {
+                .insert, .update => {
+                    var arena = std.heap.ArenaAllocator.init(self.allocator);
+                    defer arena.deinit();
+                    const parsed = try std.json.parseFromSlice(photos_mod.VideoMetadataRecord, arena.allocator(), rec.payload, .{
+                        .ignore_unknown_fields = true,
+                    });
+                    _ = try self.video_metadata.insert(parsed.value);
+                },
+                .delete => {
+                    _ = self.video_metadata.delete(rec.payload);
+                },
+                else => {},
+            },
+            COL_ALBUMS => switch (rec.opcode) {
+                .insert, .update => {
+                    var arena = std.heap.ArenaAllocator.init(self.allocator);
+                    defer arena.deinit();
+                    const parsed = try std.json.parseFromSlice(albums_mod.StoredAlbumRecord, arena.allocator(), rec.payload, .{
+                        .ignore_unknown_fields = true,
+                    });
+                    _ = try self.albums.insert(parsed.value);
+                },
+                .delete => {
+                    const album_uuid = rec.payload;
+                    _ = self.albums.delete(album_uuid);
+                    self.removeAllLinksForAlbum(album_uuid);
+                },
+                else => {},
+            },
+            COL_ALBUM_PHOTOS => switch (rec.opcode) {
+                .insert => {
+                    var arena = std.heap.ArenaAllocator.init(self.allocator);
+                    defer arena.deinit();
+                    const a = arena.allocator();
+
+                    const parsed = try std.json.parseFromSlice(albums_mod.AlbumPhotoRecord, a, rec.payload, .{
+                        .ignore_unknown_fields = true,
+                    });
+                    const ap = parsed.value;
+                    const key = try std.fmt.allocPrint(a, "{s}:{s}", .{ ap.album_uuid, ap.photo_uuid });
+
+                    if (!self.album_photos.contains(key)) {
+                        _ = try self.album_photos.insert(.{
+                            .key = key,
+                            .album_uuid = ap.album_uuid,
+                            .photo_uuid = ap.photo_uuid,
+                            .added_at = ap.added_at,
+                        });
+                        try self.indexAlbumPhoto(ap.album_uuid, ap.photo_uuid);
+                    }
+
+                    // Auto-set cover photo if album currently has no cover
+                    if (self.albums.getPtr(ap.album_uuid)) |album_ptr| {
+                        if (album_ptr.cover_photo_uuid == null) {
+                            album_ptr.cover_photo_uuid = try self.allocator.dupe(u8, ap.photo_uuid);
+                        }
+                    }
+                },
+                .delete => {
+                    var arena = std.heap.ArenaAllocator.init(self.allocator);
+                    defer arena.deinit();
+                    const a = arena.allocator();
+
+                    const parsed = try std.json.parseFromSlice(AlbumPhotoKeyPayload, a, rec.payload, .{
+                        .ignore_unknown_fields = true,
+                    });
+                    const key = try std.fmt.allocPrint(a, "{s}:{s}", .{ parsed.value.album_uuid, parsed.value.photo_uuid });
+                    _ = self.album_photos.delete(key);
+                    self.unindexAlbumPhoto(parsed.value.album_uuid, parsed.value.photo_uuid);
+                },
+                else => {},
+            },
+            else => {},
+        }
+    }
+
+    pub fn flushSnapshotLocked(self: *UserStore) !void {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        var photos_list = std.ArrayList(photos_mod.PhotoRecord).empty;
+        var p_it = self.photos.valueIterator();
+        while (p_it.next()) |v| try photos_list.append(a, v.*);
+
+        var exif_list = std.ArrayList(photos_mod.PhotoExifRecord).empty;
+        var e_it = self.photo_exif.valueIterator();
+        while (e_it.next()) |v| try exif_list.append(a, v.*);
+
+        var video_list = std.ArrayList(photos_mod.VideoMetadataRecord).empty;
+        var v_it = self.video_metadata.valueIterator();
+        while (v_it.next()) |v| try video_list.append(a, v.*);
+
+        var albums_list = std.ArrayList(albums_mod.StoredAlbumRecord).empty;
+        var a_it = self.albums.valueIterator();
+        while (a_it.next()) |v| try albums_list.append(a, v.*);
+
+        var ap_list = std.ArrayList(albums_mod.AlbumPhotoRecord).empty;
+        var ap_it = self.album_photos.valueIterator();
+        while (ap_it.next()) |v| {
+            try ap_list.append(a, .{
+                .album_uuid = v.album_uuid,
+                .photo_uuid = v.photo_uuid,
+                .added_at = v.added_at,
+            });
+        }
+
+        const snap = UserSnapshot{
+            .version = 1,
+            .photos = photos_list.items,
+            .photo_exif = exif_list.items,
+            .video_metadata = video_list.items,
+            .albums = albums_list.items,
+            .album_photos = ap_list.items,
+        };
+
+        var aw: std.Io.Writer.Allocating = .init(a);
+        try std.json.Stringify.value(snap, .{ .emit_null_optional_fields = false }, &aw.writer);
+        try self.engine.saveSnapshot(aw.written());
+    }
+
+    pub fn commitWalAndApplyLocked(self: *UserStore, collection_id: u16, opcode: zembed.Opcode, payload: []const u8) !void {
+        try self.engine.writeWal(collection_id, opcode, payload);
+        try self.applyWalRecord(.{
+            .collection_id = collection_id,
+            .opcode = opcode,
+            .payload = payload,
+        });
+        if (self.engine.shouldCompact()) {
+            try self.flushSnapshotLocked();
+        }
+    }
+
+    pub fn albumPhotoCountLocked(self: *const UserStore, album_uuid: []const u8) i32 {
+        if (self.album_to_photos.get(album_uuid)) |photo_set| {
+            return @intCast(photo_set.count());
+        }
+        return 0;
+    }
+};
+
+pub var registry_mutex: std.Io.Mutex = .init;
+pub var user_stores: std.StringHashMap(*UserStore) = undefined;
 pub var global_io: ?std.Io = null;
 pub var global_allocator: std.mem.Allocator = undefined;
 pub var global_db_dir: []const u8 = undefined;
 
 pub fn init(allocator: std.mem.Allocator, io: std.Io, db_dir: []const u8) !void {
-    db_mutex.lockUncancelable(io);
-    defer db_mutex.unlock(io);
+    registry_mutex.lockUncancelable(io);
+    defer registry_mutex.unlock(io);
 
     if (global_io != null) return;
     global_io = io;
     global_allocator = allocator;
     global_db_dir = try allocator.dupe(u8, db_dir);
-    user_dbs = std.StringHashMap(*sqlite3).init(allocator);
+    user_stores = std.StringHashMap(*UserStore).init(allocator);
 
     std.Io.Dir.cwd().createDirPath(io, global_db_dir) catch {};
 }
 
-pub fn getUserVersion(db: ?*sqlite3) i32 {
-    const sql = "PRAGMA user_version;";
-    var stmt: ?*sqlite3_stmt = null;
-    if (sqlite3_prepare_v2(db, sql, @intCast(sql.len), &stmt, null) != SQLITE_OK) return 0;
-    defer _ = sqlite3_finalize(stmt);
+pub fn getStore(username: []const u8) !*UserStore {
+    const io = global_io orelse return error.DbNotInitialized;
+    registry_mutex.lockUncancelable(io);
+    defer registry_mutex.unlock(io);
 
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
-        return sqlite3_column_int(stmt, 0);
+    if (user_stores.get(username)) |store| {
+        return store;
     }
-    return 0;
+
+    const store = try UserStore.init(global_allocator, io, global_db_dir, username);
+    errdefer store.deinit(false);
+
+    const key_dup = try global_allocator.dupe(u8, username);
+    errdefer global_allocator.free(key_dup);
+    try user_stores.put(key_dup, store);
+
+    return store;
 }
 
-pub fn setUserVersion(db: ?*sqlite3, version: i32) void {
-    const sql = std.fmt.allocPrintSentinel(global_allocator, "PRAGMA user_version = {d};", .{version}, 0) catch return;
-    defer global_allocator.free(sql);
-    var err_msg: [*c]u8 = null;
-    _ = sqlite3_exec(db, sql.ptr, null, null, &err_msg);
-    if (err_msg) |msg| sqlite3_free(msg);
-}
+pub fn flushAllUserStoresIfDirty() usize {
+    const io = global_io orelse return 0;
 
-extern "c" fn time(t: ?*i64) i64;
+    var stores = std.ArrayList(*UserStore).empty;
+    defer stores.deinit(global_allocator);
 
-fn backupDatabase(io: std.Io, path: []const u8) !void {
-    const backup_path = try std.fmt.allocPrint(global_allocator, "{s}.{d}.bak", .{ path, time(null) });
-    defer global_allocator.free(backup_path);
-
-    const cwd = std.Io.Dir.cwd();
-    var src_file = try cwd.openFile(io, path, .{});
-    defer src_file.close(io);
-
-    const size = (try src_file.stat(io)).size;
-    const buffer = try global_allocator.alloc(u8, @intCast(size));
-    defer global_allocator.free(buffer);
-
-    var reader = src_file.reader(io, &.{});
-    try reader.interface.readSliceAll(buffer);
-
-    var dst_file = try cwd.createFile(io, backup_path, .{});
-    defer dst_file.close(io);
-
-    var writer = dst_file.writer(io, &.{});
-    try writer.interface.writeAll(buffer);
-
-    std.debug.print("Backup created: {s}\n", .{backup_path});
-}
-
-pub fn syncTableSchema(comptime T: type, db: ?*sqlite3, table_name: []const u8) !void {
-    const field_names = comptime std.meta.fieldNames(T);
-    
-    const sql = try std.fmt.allocPrintSentinel(global_allocator, "PRAGMA table_info(\"{s}\");", .{table_name}, 0);
-    defer global_allocator.free(sql);
-
-    var stmt: ?*sqlite3_stmt = null;
-    if (sqlite3_prepare_v2(db, sql.ptr, @intCast(sql.len), &stmt, null) != SQLITE_OK) return error.SqlitePrepareFailed;
-    defer _ = sqlite3_finalize(stmt);
-
-    var existing_cols = std.StringHashMap(void).init(global_allocator);
-    defer existing_cols.deinit();
-
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
-        const col_name_c = sqlite3_column_text(stmt, 1);
-        const col_name = std.mem.span(col_name_c);
-        try existing_cols.put(try global_allocator.dupe(u8, col_name), {});
+    registry_mutex.lockUncancelable(io);
+    var it = user_stores.valueIterator();
+    while (it.next()) |store_ptr| {
+        stores.append(global_allocator, store_ptr.*) catch break;
     }
-    
-    // Check for missing columns
-    inline for (field_names) |field_name| {
-        if (!existing_cols.contains(field_name)) {
-            std.debug.print("Sync: Adding missing column '{s}' to table '{s}'\n", .{ field_name, table_name });
-            const alter_sql = try std.fmt.allocPrintSentinel(global_allocator, "ALTER TABLE \"{s}\" ADD COLUMN \"{s}\" TEXT;", .{ table_name, field_name }, 0);
-            defer global_allocator.free(alter_sql);
-            
-            var err_msg: [*c]u8 = null;
-            const alter_rc = sqlite3_exec(db, alter_sql.ptr, null, null, &err_msg);
-            if (alter_rc != SQLITE_OK) {
-                std.debug.print("Failed to add column: {s}\n", .{err_msg});
-                if (err_msg) |msg| sqlite3_free(msg);
-                return error.SqliteExecFailed;
+    registry_mutex.unlock(io);
+
+    var flushed: usize = 0;
+    for (stores.items) |store| {
+        store.engine.writeLock();
+        defer store.engine.writeUnlock();
+
+        if (store.engine.wal) |*w| {
+            if (w.uncompacted_records > 0) {
+                store.flushSnapshotLocked() catch |err| {
+                    std.debug.print("[zembed] failed to flush snapshot for '{s}': {}\n", .{ store.username, err });
+                    continue;
+                };
+                std.debug.print("[zembed] flushed {s}.snap.json\n", .{store.username});
+                flushed += 1;
             }
-            if (err_msg) |msg| sqlite3_free(msg);
         }
     }
-
-    // Cleanup keys
-    var it = existing_cols.keyIterator();
-    while (it.next()) |key| {
-        global_allocator.free(key.*);
-    }
-}
-
-pub fn getDb(username: []const u8) !*sqlite3 {
-    const io = global_io orelse return error.NoGlobalIo;
-    if (user_dbs.get(username)) |db| {
-        return db;
-    }
-
-    const db_path = try std.fmt.allocPrint(global_allocator, "{s}/{s}.db", .{ global_db_dir, username });
-    defer global_allocator.free(db_path);
-    const db_path_c = try std.fmt.allocPrintSentinel(global_allocator, "{s}", .{db_path}, 0);
-    defer global_allocator.free(db_path_c);
-
-    const file_exists = blk: {
-        const cwd = std.Io.Dir.cwd();
-        var f = cwd.openFile(io, db_path, .{}) catch |err| {
-            if (err == error.FileNotFound) break :blk false;
-            return err;
-        };
-        f.close(io);
-        break :blk true;
-    };
-
-    var temp_db: ?*sqlite3 = null;
-    const rc = sqlite3_open_v2(
-        db_path_c,
-        &temp_db,
-        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
-        null,
-    );
-
-    if (rc != SQLITE_OK) {
-        if (temp_db) |t| _ = sqlite3_close(t);
-        return error.SqliteOpenFailed;
-    }
-
-    const db = temp_db.?;
-
-    const current_version = getUserVersion(db);
-    const target_version: i32 = 1;
-
-    if (file_exists and current_version < target_version) {
-        try backupDatabase(io, db_path);
-    }
-
-    var err_msg: [*c]u8 = null;
-    const wal_rc = sqlite3_exec(db, "PRAGMA journal_mode=WAL;", null, null, &err_msg);
-    if (wal_rc != SQLITE_OK) {
-        std.debug.print("Failed to set WAL mode: {s}\n", .{err_msg});
-        if (err_msg) |msg| sqlite3_free(msg);
-        return error.SqliteExecFailed;
-    }
-    if (err_msg) |msg| sqlite3_free(msg);
-
-    const fk_rc = sqlite3_exec(db, "PRAGMA foreign_keys=ON;", null, null, &err_msg);
-    if (fk_rc != SQLITE_OK) {
-        std.debug.print("Failed to set foreign keys: {s}\n", .{err_msg});
-        if (err_msg) |msg| sqlite3_free(msg);
-        return error.SqliteExecFailed;
-    }
-    if (err_msg) |msg| sqlite3_free(msg);
-
-    const create_sql =
-        \\CREATE TABLE IF NOT EXISTS photos (
-        \\    uuid TEXT PRIMARY KEY,
-        \\    username TEXT NOT NULL,
-        \\    filename TEXT NOT NULL,
-        \\    extension TEXT NOT NULL,
-        \\    year TEXT NOT NULL,
-        \\    month TEXT NOT NULL,
-        \\    day TEXT NOT NULL,
-        \\    shooting_date TEXT,
-        \\    upload_date TEXT NOT NULL,
-        \\    width INTEGER,
-        \\    height INTEGER
-        \\);
-        \\CREATE INDEX IF NOT EXISTS idx_photos_username ON photos(username);
-        \\CREATE INDEX IF NOT EXISTS idx_photos_shooting_upload ON photos(shooting_date, upload_date);
-        \\CREATE TABLE IF NOT EXISTS albums (
-        \\    uuid TEXT PRIMARY KEY,
-        \\    username TEXT NOT NULL,
-        \\    name TEXT NOT NULL,
-        \\    description TEXT,
-        \\    cover_photo_uuid TEXT REFERENCES photos(uuid) ON DELETE SET NULL,
-        \\    created_at TEXT NOT NULL,
-        \\    updated_at TEXT NOT NULL
-        \\);
-        \\CREATE INDEX IF NOT EXISTS idx_albums_username ON albums(username);
-        \\CREATE TABLE IF NOT EXISTS album_photos (
-        \\    album_uuid TEXT NOT NULL REFERENCES albums(uuid) ON DELETE CASCADE,
-        \\    photo_uuid TEXT NOT NULL REFERENCES photos(uuid) ON DELETE CASCADE,
-        \\    added_at TEXT NOT NULL,
-        \\    PRIMARY KEY (album_uuid, photo_uuid)
-        \\);
-        \\CREATE INDEX IF NOT EXISTS idx_album_photos_photo ON album_photos(photo_uuid);
-    ;
-
-    const create_exif_sql = comptime blk: {
-        @setEvalBranchQuota(10000);
-        var sql: []const u8 = "CREATE TABLE IF NOT EXISTS photo_exif (uuid TEXT PRIMARY KEY REFERENCES photos(uuid) ON DELETE CASCADE";
-        for (std.meta.fieldNames(photos.PhotoExifRecord)) |field_name| {
-            if (std.mem.eql(u8, field_name, "uuid")) continue;
-            sql = sql ++ ", \"" ++ field_name ++ "\" TEXT";
-        }
-        sql = sql ++ ");\nCREATE INDEX IF NOT EXISTS idx_photo_exif_make ON photo_exif(\"Make\");\nCREATE INDEX IF NOT EXISTS idx_photo_exif_model ON photo_exif(\"Model\");\x00";
-        break :blk sql;
-    };
-
-    const create_video_meta_sql = comptime blk: {
-        @setEvalBranchQuota(10000);
-        var sql: []const u8 = "CREATE TABLE IF NOT EXISTS video_metadata (uuid TEXT PRIMARY KEY REFERENCES photos(uuid) ON DELETE CASCADE";
-        for (std.meta.fieldNames(photos.VideoMetadataRecord)) |field_name| {
-            if (std.mem.eql(u8, field_name, "uuid")) continue;
-            sql = sql ++ ", \"" ++ field_name ++ "\" TEXT";
-        }
-        sql = sql ++ ");\x00";
-        break :blk sql;
-    };
-
-    const create_rc = sqlite3_exec(db, create_sql, null, null, &err_msg);
-    if (create_rc != SQLITE_OK) {
-        std.debug.print("Failed to run migrations: {s}\n", .{err_msg});
-        if (err_msg) |msg| sqlite3_free(msg);
-        return error.SqliteExecFailed;
-    }
-    if (err_msg) |msg| sqlite3_free(msg);
-
-    const create_exif_rc = sqlite3_exec(db, create_exif_sql.ptr, null, null, &err_msg);
-    if (create_exif_rc != SQLITE_OK) {
-        std.debug.print("Failed to run exif migrations: {s}\n", .{err_msg});
-        if (err_msg) |msg| sqlite3_free(msg);
-        return error.SqliteExecFailed;
-    }
-    if (err_msg) |msg| sqlite3_free(msg);
-
-    const create_video_meta_rc = sqlite3_exec(db, create_video_meta_sql.ptr, null, null, &err_msg);
-    if (create_video_meta_rc != SQLITE_OK) {
-        std.debug.print("Failed to run video meta migrations: {s}\n", .{err_msg});
-        if (err_msg) |msg| sqlite3_free(msg);
-        return error.SqliteExecFailed;
-    }
-    if (err_msg) |msg| sqlite3_free(msg);
-
-    // Automatically sync dynamic tables
-    try syncTableSchema(photos.PhotoExifRecord, db, "photo_exif");
-    try syncTableSchema(photos.VideoMetadataRecord, db, "video_metadata");
-
-    // After all migrations are successful, set the version
-    if (current_version < target_version) {
-        setUserVersion(db, target_version);
-    }
-
-    const username_dup = try global_allocator.dupe(u8, username);
-    try user_dbs.put(username_dup, db);
-
-    return db;
+    return flushed;
 }
 
 pub fn deinit() void {
-    if (global_io) |io| {
-        db_mutex.lockUncancelable(io);
-        defer db_mutex.unlock(io);
+    deinitWithFlush(true);
+}
 
-        var it = user_dbs.iterator();
+pub fn deinitWithFlush(flush_on_close: bool) void {
+    if (global_io) |io| {
+        registry_mutex.lockUncancelable(io);
+        defer registry_mutex.unlock(io);
+
+        var it = user_stores.iterator();
         while (it.next()) |entry| {
-            _ = sqlite3_close(entry.value_ptr.*);
+            entry.value_ptr.*.deinit(flush_on_close);
             global_allocator.free(entry.key_ptr.*);
         }
-        user_dbs.deinit();
+        user_stores.deinit();
         global_allocator.free(global_db_dir);
+        global_io = null;
     }
 }

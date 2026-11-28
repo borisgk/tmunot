@@ -1,6 +1,8 @@
 .zig-cache/
 .agents/
 .antigravity/
+.local/
+docs/
 input/
 output/
 zig-out/

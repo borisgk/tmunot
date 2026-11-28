@@ -30,7 +30,12 @@
     // `zig build --fetch` can be used to fetch all dependencies of a package, recursively.
     // Once all dependencies are fetched, `zig build` no longer requires
     // internet connectivity.
-    .dependencies = .{},
+    .dependencies = .{
+        .zembed = .{
+            .url = "git+https://github.com/borisgk/zembed#aebb71f0938c36a9fb3f405342cd9123f2f30e28",
+            .hash = "zembed-0.1.0-CywvZrSRAAD1Q9WsAvX4KUdpkI4pH24lH95DJKv_ABhE",
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",

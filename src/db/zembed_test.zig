@@ -1,0 +1,238 @@
+const std = @import("std");
+const testing = std.testing;
+const core = @import("core.zig");
+const users = @import("users.zig");
+const photos = @import("photos.zig");
+const albums = @import("albums.zig");
+
+fn cleanupDir(io: std.Io, path: []const u8) void {
+    std.Io.Dir.cwd().deleteTree(io, path) catch {};
+}
+
+fn freePhotoSlice(allocator: std.mem.Allocator, list: []photos.PhotoRecord) void {
+    for (list) |*p| p.deinit(allocator);
+    allocator.free(list);
+}
+
+fn freeAlbumRecord(allocator: std.mem.Allocator, a: albums.AlbumRecord) void {
+    allocator.free(a.uuid);
+    allocator.free(a.username);
+    allocator.free(a.name);
+    if (a.description) |d| allocator.free(d);
+    if (a.cover_photo_uuid) |c| allocator.free(c);
+    if (a.cover_photo_extension) |e| allocator.free(e);
+    allocator.free(a.created_at);
+    allocator.free(a.updated_at);
+}
+
+test "zembed users store CRUD, WAL replay, and snapshot reload" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const dir = "/tmp/tmunot_zembed_test_users";
+    cleanupDir(io, dir);
+    defer cleanupDir(io, dir);
+
+    // 1. Create, update, delete users
+    try users.initUsersDb(allocator, io, dir);
+    try users.insertUser("alice", "hash1", "Alice", true, null);
+    try users.insertUser("bob", "hash2", "Bob", false, "jpg");
+    try testing.expectError(error.UserAlreadyExists, users.insertUser("alice", "x", "x", false, null));
+
+    try users.updateUser("alice", "hash1_new", "Alice Smith", null, "png");
+    try users.updateUser("bob", null, null, null, ""); // clear avatar_ext
+
+    {
+        var alice = (try users.getUser("alice", allocator)).?;
+        defer alice.deinit(allocator);
+        try testing.expectEqualStrings("hash1_new", alice.password_hash);
+        try testing.expectEqualStrings("Alice Smith", alice.real_name);
+        try testing.expect(alice.is_admin);
+        try testing.expectEqualStrings("png", alice.avatar_ext.?);
+    }
+
+    try users.deleteUser("bob");
+    try testing.expect((try users.getUser("bob", allocator)) == null);
+
+    // 2. Shutdown (flushes snapshot) and reload from disk
+    users.deinitUsersDb();
+    try users.initUsersDb(allocator, io, dir);
+    defer users.deinitUsersDb();
+
+    const all = try users.getUsers(allocator);
+    defer {
+        for (all) |*u| u.deinit(allocator);
+        allocator.free(all);
+    }
+    try testing.expectEqual(@as(usize, 1), all.len);
+    try testing.expectEqualStrings("alice", all[0].username);
+    try testing.expectEqualStrings("Alice Smith", all[0].real_name);
+    try testing.expectEqualStrings("png", all[0].avatar_ext.?);
+}
+
+test "zembed photos, EXIF, video metadata, albums, cascades, and WAL crash replay" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const dir = "/tmp/tmunot_zembed_test_media";
+    cleanupDir(io, dir);
+    defer cleanupDir(io, dir);
+
+    try core.init(allocator, io, dir);
+
+    // Insert photos across two years
+    try photos.insertPhoto(.{
+        .uuid = "p-old",
+        .username = "alice",
+        .filename = "old.jpg",
+        .extension = "jpg",
+        .year = "2024",
+        .month = "05",
+        .day = "10",
+        .shooting_date = "2024-05-10 12:00:00",
+        .upload_date = "2026-01-01 00:00:00",
+        .width = 800,
+        .height = 600,
+    });
+    try photos.insertPhoto(.{
+        .uuid = "p-new",
+        .username = "alice",
+        .filename = "new.mp4",
+        .extension = "mp4",
+        .year = "2026",
+        .month = "11",
+        .day = "28",
+        .shooting_date = null,
+        .upload_date = "2026-11-28 02:00:00",
+        .width = null,
+        .height = null,
+    });
+    try photos.updatePhotoDimensions("alice", "p-new", 1920, 1080);
+
+    // Sparse EXIF + video metadata
+    try photos.insertPhotoExif("alice", .{
+        .uuid = "p-old",
+        .Make = "Fujifilm",
+        .Model = "X-T5",
+        .FNumber = "f/2.0",
+    });
+    try photos.insertVideoMetadata("alice", .{
+        .uuid = "p-new",
+        .codec_name = "h264",
+        .duration = "12.5",
+    });
+
+    // Verify sorting (DESC), year filtering, and distinct years
+    {
+        const all_photos = try photos.getUserPhotos("alice", allocator);
+        defer freePhotoSlice(allocator, all_photos);
+        try testing.expectEqual(@as(usize, 2), all_photos.len);
+        try testing.expectEqualStrings("p-new", all_photos[0].uuid);
+        try testing.expectEqual(@as(?i32, 1920), all_photos[0].width);
+        try testing.expectEqualStrings("p-old", all_photos[1].uuid);
+
+        const only_2024 = try photos.getUserPhotosFiltered("alice", "2024", allocator);
+        defer freePhotoSlice(allocator, only_2024);
+        try testing.expectEqual(@as(usize, 1), only_2024.len);
+        try testing.expectEqualStrings("p-old", only_2024[0].uuid);
+
+        const years = try photos.getUserPhotoYears("alice", allocator);
+        defer {
+            for (years) |y| allocator.free(y);
+            allocator.free(years);
+        }
+        try testing.expectEqual(@as(usize, 2), years.len);
+        try testing.expectEqualStrings("2026", years[0]);
+        try testing.expectEqualStrings("2024", years[1]);
+    }
+
+    // Albums + deduplicated insertAlbumPhoto + auto-cover
+    try albums.insertAlbum(.{
+        .uuid = "alb-1",
+        .username = "alice",
+        .name = "Trips",
+        .description = "Favorites",
+        .cover_photo_uuid = null,
+        .cover_photo_extension = null,
+        .photo_count = 0,
+        .created_at = "2026-11-28 01:00:00",
+        .updated_at = "2026-11-28 01:00:00",
+    });
+    try albums.insertAlbumPhoto("alice", .{ .album_uuid = "alb-1", .photo_uuid = "p-old", .added_at = "2026-11-28 01:01:00" });
+    try albums.insertAlbumPhoto("alice", .{ .album_uuid = "alb-1", .photo_uuid = "p-old", .added_at = "2026-11-28 01:02:00" }); // duplicate ignored
+    try albums.insertAlbumPhoto("alice", .{ .album_uuid = "alb-1", .photo_uuid = "p-new", .added_at = "2026-11-28 01:03:00" });
+
+    {
+        const alb = (try albums.getAlbum("alice", "alb-1", allocator)).?;
+        defer freeAlbumRecord(allocator, alb);
+        try testing.expectEqual(@as(i32, 2), alb.photo_count);
+        try testing.expectEqualStrings("p-old", alb.cover_photo_uuid.?);
+        try testing.expectEqualStrings("jpg", alb.cover_photo_extension.?);
+
+        // Album photos are sorted chronologically ASC (oldest first)
+        const alb_photos = try albums.getAlbumPhotos("alice", "alb-1", allocator);
+        defer freePhotoSlice(allocator, alb_photos);
+        try testing.expectEqual(@as(usize, 2), alb_photos.len);
+        try testing.expectEqualStrings("p-old", alb_photos[0].uuid);
+        try testing.expectEqualStrings("p-new", alb_photos[1].uuid);
+    }
+
+    // Update date on p-new
+    try photos.updatePhotoDate("alice", "p-new", "2025", "03", "15", "2025-03-15 09:30:00");
+    {
+        const d = (try photos.getPhotoDate("alice", "p-new", allocator)).?;
+        defer allocator.free(d);
+        try testing.expectEqualStrings("2025-03-15 09:30:00", d);
+    }
+
+    // Delete p-old -> must cascade EXIF, album_photos link, and clear album cover_photo_uuid
+    try photos.deletePhoto("alice", "p-old");
+
+    // Simulate ungraceful crash (NO snapshot flush on close!) -> verify WAL replay recovers everything
+    core.deinitWithFlush(false);
+
+    try core.init(allocator, io, dir);
+    defer core.deinit();
+
+    try testing.expect((try photos.getPhotoLocationForUser("alice", "p-old", allocator)) == null);
+    try testing.expect((try photos.getPhotoExif("alice", "p-old", allocator)) == null);
+
+    {
+        const loc = (try photos.getPhotoLocation("p-new", allocator)).?;
+        defer {
+            allocator.free(loc.username);
+            allocator.free(loc.year);
+            allocator.free(loc.month);
+            allocator.free(loc.extension);
+        }
+        try testing.expectEqualStrings("alice", loc.username);
+        try testing.expectEqualStrings("2025", loc.year);
+        try testing.expectEqualStrings("03", loc.month);
+        try testing.expectEqualStrings("mp4", loc.extension);
+    }
+
+    {
+        var vm = (try photos.getVideoMetadata("alice", "p-new", allocator)).?;
+        defer vm.deinit(allocator);
+        try testing.expectEqualStrings("h264", vm.codec_name.?);
+        try testing.expectEqualStrings("12.5", vm.duration.?);
+    }
+
+    {
+        const alb = (try albums.getAlbum("alice", "alb-1", allocator)).?;
+        defer freeAlbumRecord(allocator, alb);
+        try testing.expectEqual(@as(i32, 1), alb.photo_count);
+        try testing.expect(alb.cover_photo_uuid == null);
+        try testing.expect(alb.cover_photo_extension == null);
+    }
+
+    // Delete album and verify snapshot flush + reload
+    try albums.deleteAlbum("alice", "alb-1");
+    core.deinit();
+
+    try core.init(allocator, io, dir);
+    const remaining_albums = try albums.getAlbums("alice", allocator);
+    defer {
+        for (remaining_albums) |a| freeAlbumRecord(allocator, a);
+        allocator.free(remaining_albums);
+    }
+    try testing.expectEqual(@as(usize, 0), remaining_albums.len);
+}

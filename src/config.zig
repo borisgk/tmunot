@@ -1,26 +1,145 @@
 const std = @import("std");
 
-pub var resolved_config_path: []const u8 = "config.json";
+pub var resolved_config_path: ?[]const u8 = null;
 
-pub const OutputConfig = struct {
-    name: []const u8,
-    target_width: i32,
-    target_height: i32,
+pub const CliOverrides = struct {
+    originals_dir: ?[]const u8 = null,
+    data_dir: ?[]const u8 = null,
+    listen_addr: ?[]const u8 = null,
+    port: ?u16 = null,
+    insecure_cookies: bool = false,
+};
+
+const RawConfig = struct {
+    originals_dir: ?[]const u8 = null,
+    data_dir: ?[]const u8 = null,
+    listen_addr: ?[]const u8 = null,
+    quality: ?i32 = null,
+    gallery_thumbnail_height: ?i32 = null,
+    preview_max_size: ?i32 = null,
+    thumbnail_max_size: ?i32 = null,
+    secure_cookies: ?bool = null,
+    db_dir: ?[]const u8 = null,
+    avatars_dir: ?[]const u8 = null,
+    previews_dir: ?[]const u8 = null,
+    thumbnails_dir: ?[]const u8 = null,
+    hover_previews_dir: ?[]const u8 = null,
+    jwt_secret_path: ?[]const u8 = null,
 };
 
 pub const Config = struct {
-    backend: []const u8,
+    originals_dir: []const u8,
+    data_dir: []const u8,
+    listen_addr: []const u8,
     quality: i32,
     gallery_thumbnail_height: i32,
+    preview_max_size: i32,
+    thumbnail_max_size: i32,
+    secure_cookies: bool,
     db_dir: []const u8,
-    originals_dir: []const u8,
+    avatars_dir: []const u8,
     previews_dir: []const u8,
     thumbnails_dir: []const u8,
     hover_previews_dir: []const u8,
-    outputs: []OutputConfig,
+    jwt_secret_path: []const u8,
+
+    pub fn deinit(self: Config, allocator: std.mem.Allocator) void {
+        allocator.free(self.originals_dir);
+        allocator.free(self.data_dir);
+        allocator.free(self.listen_addr);
+        allocator.free(self.db_dir);
+        allocator.free(self.avatars_dir);
+        allocator.free(self.previews_dir);
+        allocator.free(self.thumbnails_dir);
+        allocator.free(self.hover_previews_dir);
+        allocator.free(self.jwt_secret_path);
+    }
 };
 
-pub fn loadConfig(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Config {
+fn trimTrailingSlashes(path: []const u8) []const u8 {
+    if (path.len <= 1) return path;
+    var end = path.len;
+    while (end > 1 and path[end - 1] == '/') : (end -= 1) {}
+    return path[0..end];
+}
+
+fn resolveSubPath(allocator: std.mem.Allocator, override_path: ?[]const u8, data_dir: []const u8, leaf: []const u8) ![]const u8 {
+    if (override_path) |p| {
+        if (p.len > 0) return allocator.dupe(u8, trimTrailingSlashes(p));
+    }
+    if (std.mem.eql(u8, data_dir, "/")) {
+        return std.fmt.allocPrint(allocator, "/{s}", .{leaf});
+    }
+    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ data_dir, leaf });
+}
+
+fn resolveConfig(allocator: std.mem.Allocator, raw: RawConfig, overrides: CliOverrides) !Config {
+    const originals_raw = overrides.originals_dir orelse raw.originals_dir orelse return error.MissingOriginalsDir;
+    const originals_trimmed = std.mem.trim(u8, originals_raw, " \t\r\n");
+    if (originals_trimmed.len == 0) return error.MissingOriginalsDir;
+
+    const data_dir_raw = overrides.data_dir orelse raw.data_dir orelse "/var/lib/tmunot";
+    const data_dir_trimmed = trimTrailingSlashes(std.mem.trim(u8, data_dir_raw, " \t\r\n"));
+    if (data_dir_trimmed.len == 0) return error.InvalidDataDir;
+
+    const originals_dir = try allocator.dupe(u8, trimTrailingSlashes(originals_trimmed));
+    errdefer allocator.free(originals_dir);
+
+    const data_dir = try allocator.dupe(u8, data_dir_trimmed);
+    errdefer allocator.free(data_dir);
+
+    const listen_addr = if (overrides.listen_addr) |addr|
+        try allocator.dupe(u8, addr)
+    else if (overrides.port) |port|
+        try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{port})
+    else
+        try allocator.dupe(u8, raw.listen_addr orelse "0.0.0.0:3001");
+    errdefer allocator.free(listen_addr);
+
+    const db_dir = try resolveSubPath(allocator, raw.db_dir, data_dir, "db");
+    errdefer allocator.free(db_dir);
+
+    const avatars_dir = try resolveSubPath(allocator, raw.avatars_dir, data_dir, "avatars");
+    errdefer allocator.free(avatars_dir);
+
+    const previews_dir = try resolveSubPath(allocator, raw.previews_dir, data_dir, "previews");
+    errdefer allocator.free(previews_dir);
+
+    const thumbnails_dir = try resolveSubPath(allocator, raw.thumbnails_dir, data_dir, "thumbnails");
+    errdefer allocator.free(thumbnails_dir);
+
+    const hover_previews_dir = try resolveSubPath(allocator, raw.hover_previews_dir, data_dir, "hover_previews");
+    errdefer allocator.free(hover_previews_dir);
+
+    const jwt_secret_path = try resolveSubPath(allocator, raw.jwt_secret_path, data_dir, "jwt_secret.bin");
+    errdefer allocator.free(jwt_secret_path);
+
+    const preview_max_size = raw.preview_max_size orelse 1200;
+    const thumbnail_max_size = raw.thumbnail_max_size orelse 600;
+
+    return .{
+        .originals_dir = originals_dir,
+        .data_dir = data_dir,
+        .listen_addr = listen_addr,
+        .quality = raw.quality orelse 90,
+        .gallery_thumbnail_height = raw.gallery_thumbnail_height orelse 165,
+        .preview_max_size = preview_max_size,
+        .thumbnail_max_size = thumbnail_max_size,
+        .secure_cookies = if (overrides.insecure_cookies) false else (raw.secure_cookies orelse true),
+        .db_dir = db_dir,
+        .avatars_dir = avatars_dir,
+        .previews_dir = previews_dir,
+        .thumbnails_dir = thumbnails_dir,
+        .hover_previews_dir = hover_previews_dir,
+        .jwt_secret_path = jwt_secret_path,
+    };
+}
+
+pub fn defaultConfig(allocator: std.mem.Allocator, overrides: CliOverrides) !Config {
+    return resolveConfig(allocator, .{}, overrides);
+}
+
+pub fn loadConfig(allocator: std.mem.Allocator, io: std.Io, path: []const u8, overrides: CliOverrides) !Config {
     const cwd = std.Io.Dir.cwd();
     var file = try cwd.openFile(io, path, .{});
     defer file.close(io);
@@ -32,130 +151,70 @@ pub fn loadConfig(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !C
     var out_buf: [1024 * 10]u8 = undefined; // 10KB is plenty
     const size = try reader.readSliceShort(&out_buf);
 
-    const parsed = try std.json.parseFromSlice(Config, allocator, out_buf[0..size], .{});
+    return parseConfigJson(allocator, out_buf[0..size], overrides);
+}
+
+pub fn parseConfigJson(allocator: std.mem.Allocator, json: []const u8, overrides: CliOverrides) !Config {
+    const parsed = try std.json.parseFromSlice(RawConfig, allocator, json, .{
+        .ignore_unknown_fields = true,
+    });
     defer parsed.deinit();
 
-    // Deep copy slices to ensure they persist after parsed deinitialization
-    const outputs = try allocator.alloc(OutputConfig, parsed.value.outputs.len);
-    for (parsed.value.outputs, 0..) |out, i| {
-        outputs[i] = .{
-            .name = try allocator.dupe(u8, out.name),
-            .target_width = out.target_width,
-            .target_height = out.target_height,
-        };
-    }
-
-    // Sort outputs from largest to smallest by target_height for the cascade optimization
-    std.mem.sort(OutputConfig, outputs, {}, struct {
-        fn lessThan(_: void, a: OutputConfig, b: OutputConfig) bool {
-            return a.target_height > b.target_height;
-        }
-    }.lessThan);
-
-    return .{
-        .backend = try allocator.dupe(u8, parsed.value.backend),
-        .quality = parsed.value.quality,
-        .gallery_thumbnail_height = parsed.value.gallery_thumbnail_height,
-        .db_dir = try allocator.dupe(u8, parsed.value.db_dir),
-        .originals_dir = try allocator.dupe(u8, parsed.value.originals_dir),
-        .previews_dir = try allocator.dupe(u8, parsed.value.previews_dir),
-        .thumbnails_dir = try allocator.dupe(u8, parsed.value.thumbnails_dir),
-        .hover_previews_dir = try allocator.dupe(u8, parsed.value.hover_previews_dir),
-        .outputs = outputs,
-    };
+    return resolveConfig(allocator, parsed.value, overrides);
 }
 
-pub fn saveConfig(io: std.Io, path: []const u8, config: Config) !void {
-    const cwd = std.Io.Dir.cwd();
-    var file = try cwd.createFile(io, path, .{});
-    defer file.close(io);
-
-    var write_buffer: [1024 * 10]u8 = undefined;
-    var buffered_writer = file.writer(io, &write_buffer);
-    const writer = &buffered_writer.interface;
-
-    try std.json.Stringify.value(config, .{ .whitespace = .indent_4 }, writer);
-    try buffered_writer.flush();
-}
-
-pub fn parseConfigJson(allocator: std.mem.Allocator, json: []const u8) !Config {
-    const parsed = try std.json.parseFromSlice(Config, allocator, json, .{});
-    defer parsed.deinit();
-
-    // Deep copy slices to ensure they persist after parsed deinitialization
-    const outputs = try allocator.alloc(OutputConfig, parsed.value.outputs.len);
-    for (parsed.value.outputs, 0..) |out, i| {
-        outputs[i] = .{
-            .name = try allocator.dupe(u8, out.name),
-            .target_width = out.target_width,
-            .target_height = out.target_height,
-        };
-    }
-
-    // Sort outputs from largest to smallest by target_height for the cascade optimization
-    std.mem.sort(OutputConfig, outputs, {}, struct {
-        fn lessThan(_: void, a: OutputConfig, b: OutputConfig) bool {
-            return a.target_height > b.target_height;
-        }
-    }.lessThan);
-
-    return .{
-        .backend = try allocator.dupe(u8, parsed.value.backend),
-        .quality = parsed.value.quality,
-        .gallery_thumbnail_height = parsed.value.gallery_thumbnail_height,
-        .db_dir = try allocator.dupe(u8, parsed.value.db_dir),
-        .originals_dir = try allocator.dupe(u8, parsed.value.originals_dir),
-        .previews_dir = try allocator.dupe(u8, parsed.value.previews_dir),
-        .thumbnails_dir = try allocator.dupe(u8, parsed.value.thumbnails_dir),
-        .hover_previews_dir = try allocator.dupe(u8, parsed.value.hover_previews_dir),
-        .outputs = outputs,
-    };
-}
-
-test "parseConfigJson" {
+test "parseConfigJson minimal defaults and unknown fields" {
     const testing = std.testing;
     const allocator = testing.allocator;
 
-    const json = 
+    const json =
         \\{
-        \\    "backend": "vips",
-        \\    "quality": 85,
-        \\    "gallery_thumbnail_height": 200,
-        \\    "db_dir": "db",
-        \\    "originals_dir": "orig",
-        \\    "previews_dir": "prev",
-        \\    "thumbnails_dir": "thumb",
-        \\    "hover_previews_dir": "hover",
-        \\    "outputs": [
-        \\        { "name": "small", "target_width": 300, "target_height": 300 },
-        \\        { "name": "large", "target_width": 1200, "target_height": 1200 }
-        \\    ]
+        \\    "originals_dir": "/mnt/photos/",
+        \\    "data_dir": "./.local/",
+        \\    "legacy_unknown_field": "ignored"
         \\}
     ;
 
-    const config = try parseConfigJson(allocator, json);
-    
-    // Test simple values
-    try testing.expectEqualStrings("vips", config.backend);
-    try testing.expectEqual(@as(i32, 85), config.quality);
-    try testing.expectEqual(@as(i32, 200), config.gallery_thumbnail_height);
+    const config = try parseConfigJson(allocator, json, .{});
+    defer config.deinit(allocator);
 
-    // Test sorting of outputs (largest target_height first)
-    try testing.expectEqual(@as(usize, 2), config.outputs.len);
-    try testing.expectEqualStrings("large", config.outputs[0].name);
-    try testing.expectEqual(@as(i32, 1200), config.outputs[0].target_height);
-    try testing.expectEqualStrings("small", config.outputs[1].name);
-    try testing.expectEqual(@as(i32, 300), config.outputs[1].target_height);
+    try testing.expectEqualStrings("/mnt/photos", config.originals_dir);
+    try testing.expectEqualStrings("./.local", config.data_dir);
+    try testing.expectEqualStrings("0.0.0.0:3001", config.listen_addr);
+    try testing.expectEqual(@as(i32, 90), config.quality);
+    try testing.expectEqual(@as(i32, 165), config.gallery_thumbnail_height);
+    try testing.expectEqual(@as(i32, 1200), config.preview_max_size);
+    try testing.expectEqual(@as(i32, 600), config.thumbnail_max_size);
+    try testing.expect(config.secure_cookies);
+    try testing.expectEqualStrings("./.local/db", config.db_dir);
+    try testing.expectEqualStrings("./.local/avatars", config.avatars_dir);
+    try testing.expectEqualStrings("./.local/previews", config.previews_dir);
+    try testing.expectEqualStrings("./.local/thumbnails", config.thumbnails_dir);
+    try testing.expectEqualStrings("./.local/hover_previews", config.hover_previews_dir);
+    try testing.expectEqualStrings("./.local/jwt_secret.bin", config.jwt_secret_path);
+}
 
-    // Free all allocated memory
-    allocator.free(config.backend);
-    allocator.free(config.db_dir);
-    allocator.free(config.originals_dir);
-    allocator.free(config.previews_dir);
-    allocator.free(config.thumbnails_dir);
-    allocator.free(config.hover_previews_dir);
-    for (config.outputs) |out| {
-        allocator.free(out.name);
-    }
-    allocator.free(config.outputs);
+test "parseConfigJson CLI overrides and missing originals_dir" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    try testing.expectError(error.MissingOriginalsDir, parseConfigJson(allocator, "{}", .{}));
+
+    const config = try parseConfigJson(allocator,
+        \\{
+        \\    "originals_dir": "/mnt/photos",
+        \\    "secure_cookies": true
+        \\}
+    , .{
+        .data_dir = "./.local",
+        .port = 4000,
+        .insecure_cookies = true,
+    });
+    defer config.deinit(allocator);
+
+    try testing.expectEqualStrings("/mnt/photos", config.originals_dir);
+    try testing.expectEqualStrings("./.local", config.data_dir);
+    try testing.expectEqualStrings("127.0.0.1:4000", config.listen_addr);
+    try testing.expect(!config.secure_cookies);
+    try testing.expectEqualStrings("./.local/db", config.db_dir);
 }

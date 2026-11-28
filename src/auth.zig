@@ -24,18 +24,17 @@ pub const AuthContext = struct {
     io: std.Io,
     jwt_secret: []const u8,
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, users_file_path: []const u8) !*AuthContext {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, db_dir: []const u8, jwt_secret_path: []const u8) !*AuthContext {
         var self = try allocator.create(AuthContext);
         self.* = .{
             .allocator = allocator,
             .io = io,
-            .jwt_secret = try initJwtSecret(allocator, io),
+            .jwt_secret = try initJwtSecret(allocator, io, jwt_secret_path),
         };
 
-        const db_path = "users.db";
-        try db.initUsersDb(allocator, io, db_path);
+        try db.initUsersDb(allocator, io, db_dir);
 
-        try self.migrateFromJSON(users_file_path);
+        try self.migrateFromJSON("users.json");
 
         // Ensure admin exists
         const users_list = try db.getUsers(allocator);
@@ -50,7 +49,7 @@ pub const AuthContext = struct {
         }
 
         if (users_list.len == 0) {
-            std.debug.print("users.db is empty, creating default admin user.\n", .{});
+            std.debug.print("users store is empty, creating default admin user.\n", .{});
             try self.createUser("admin", "admin", "Administrator", true);
         }
 
@@ -63,13 +62,12 @@ pub const AuthContext = struct {
         self.allocator.destroy(self);
     }
 
-    fn initJwtSecret(allocator: std.mem.Allocator, io: std.Io) ![]const u8 {
+    fn initJwtSecret(allocator: std.mem.Allocator, io: std.Io, secret_file_path: []const u8) ![]const u8 {
         if (std.c.getenv("JWT_SECRET_KEY")) |env_secret_c| {
             const env_secret = std.mem.span(env_secret_c);
             return allocator.dupe(u8, env_secret);
         }
 
-        const secret_file_path = "jwt_secret.bin";
         const cwd = std.Io.Dir.cwd();
 
         // 1. Try to open and read existing secret

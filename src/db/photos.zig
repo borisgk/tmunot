@@ -9,10 +9,64 @@ pub const PhotoRecord = struct {
     year: []const u8,
     month: []const u8,
     day: []const u8,
-    shooting_date: ?[]const u8,
+    shooting_date: ?[]const u8 = null,
     upload_date: []const u8,
-    width: ?i32,
-    height: ?i32,
+    width: ?i32 = null,
+    height: ?i32 = null,
+
+    pub fn clone(self: PhotoRecord, allocator: std.mem.Allocator) !PhotoRecord {
+        const uuid = try allocator.dupe(u8, self.uuid);
+        errdefer allocator.free(uuid);
+
+        const username = try allocator.dupe(u8, self.username);
+        errdefer allocator.free(username);
+
+        const filename = try allocator.dupe(u8, self.filename);
+        errdefer allocator.free(filename);
+
+        const extension = try allocator.dupe(u8, self.extension);
+        errdefer allocator.free(extension);
+
+        const year = try allocator.dupe(u8, self.year);
+        errdefer allocator.free(year);
+
+        const month = try allocator.dupe(u8, self.month);
+        errdefer allocator.free(month);
+
+        const day = try allocator.dupe(u8, self.day);
+        errdefer allocator.free(day);
+
+        const shooting_date = if (self.shooting_date) |sd| try allocator.dupe(u8, sd) else null;
+        errdefer if (shooting_date) |sd| allocator.free(sd);
+
+        const upload_date = try allocator.dupe(u8, self.upload_date);
+
+        return .{
+            .uuid = uuid,
+            .username = username,
+            .filename = filename,
+            .extension = extension,
+            .year = year,
+            .month = month,
+            .day = day,
+            .shooting_date = shooting_date,
+            .upload_date = upload_date,
+            .width = self.width,
+            .height = self.height,
+        };
+    }
+
+    pub fn deinit(self: *PhotoRecord, allocator: std.mem.Allocator) void {
+        allocator.free(self.uuid);
+        allocator.free(self.username);
+        allocator.free(self.filename);
+        allocator.free(self.extension);
+        allocator.free(self.year);
+        allocator.free(self.month);
+        allocator.free(self.day);
+        if (self.shooting_date) |sd| allocator.free(sd);
+        allocator.free(self.upload_date);
+    }
 };
 
 pub const VideoMetadataRecord = struct {
@@ -27,6 +81,36 @@ pub const VideoMetadataRecord = struct {
     encoder: ?[]const u8 = null,
     creation_time: ?[]const u8 = null,
     location: ?[]const u8 = null,
+
+    pub fn clone(self: VideoMetadataRecord, allocator: std.mem.Allocator) !VideoMetadataRecord {
+        @setEvalBranchQuota(10000);
+        var out: VideoMetadataRecord = .{ .uuid = try allocator.dupe(u8, self.uuid) };
+        errdefer out.deinit(allocator);
+
+        inline for (comptime std.meta.fieldNames(VideoMetadataRecord)) |field_name| {
+            if (comptime !std.mem.eql(u8, field_name, "uuid")) {
+                if (@field(self, field_name)) |val| {
+                    @field(out, field_name) = try allocator.dupe(u8, val);
+                } else {
+                    @field(out, field_name) = null;
+                }
+            }
+        }
+        return out;
+    }
+
+    pub fn deinit(self: *VideoMetadataRecord, allocator: std.mem.Allocator) void {
+        @setEvalBranchQuota(10000);
+        allocator.free(self.uuid);
+        inline for (comptime std.meta.fieldNames(VideoMetadataRecord)) |field_name| {
+            if (comptime !std.mem.eql(u8, field_name, "uuid")) {
+                if (@field(self, field_name)) |val| {
+                    allocator.free(val);
+                    @field(self, field_name) = null;
+                }
+            }
+        }
+    }
 };
 
 pub const PhotoExifRecord = struct {
@@ -194,8 +278,37 @@ pub const PhotoExifRecord = struct {
     Gamma: ?[]const u8 = null,
     PrintImageMatching: ?[]const u8 = null,
     Padding: ?[]const u8 = null,
-};
 
+    pub fn clone(self: PhotoExifRecord, allocator: std.mem.Allocator) !PhotoExifRecord {
+        @setEvalBranchQuota(20000);
+        var out: PhotoExifRecord = .{ .uuid = try allocator.dupe(u8, self.uuid) };
+        errdefer out.deinit(allocator);
+
+        inline for (comptime std.meta.fieldNames(PhotoExifRecord)) |field_name| {
+            if (comptime !std.mem.eql(u8, field_name, "uuid")) {
+                if (@field(self, field_name)) |val| {
+                    @field(out, field_name) = try allocator.dupe(u8, val);
+                } else {
+                    @field(out, field_name) = null;
+                }
+            }
+        }
+        return out;
+    }
+
+    pub fn deinit(self: *PhotoExifRecord, allocator: std.mem.Allocator) void {
+        @setEvalBranchQuota(20000);
+        allocator.free(self.uuid);
+        inline for (comptime std.meta.fieldNames(PhotoExifRecord)) |field_name| {
+            if (comptime !std.mem.eql(u8, field_name, "uuid")) {
+                if (@field(self, field_name)) |val| {
+                    allocator.free(val);
+                    @field(self, field_name) = null;
+                }
+            }
+        }
+    }
+};
 
 pub const LocationRecord = struct {
     username: []const u8,
@@ -203,273 +316,125 @@ pub const LocationRecord = struct {
     month: []const u8,
     extension: []const u8,
 };
+
+pub fn photoOrderDesc(_: void, a: PhotoRecord, b: PhotoRecord) bool {
+    const date_a = a.shooting_date orelse a.upload_date;
+    const date_b = b.shooting_date orelse b.upload_date;
+    const primary = std.mem.order(u8, date_a, date_b);
+    if (primary != .eq) return primary == .gt;
+    return std.mem.order(u8, a.upload_date, b.upload_date) == .gt;
+}
+
+pub fn photoOrderAsc(_: void, a: PhotoRecord, b: PhotoRecord) bool {
+    const date_a = a.shooting_date orelse a.upload_date;
+    const date_b = b.shooting_date orelse b.upload_date;
+    const primary = std.mem.order(u8, date_a, date_b);
+    if (primary != .eq) return primary == .lt;
+    return std.mem.order(u8, a.upload_date, b.upload_date) == .lt;
+}
+
 pub fn insertPhoto(record: PhotoRecord) !void {
-    const io = core.global_io orelse return error.DbNotInitialized;
-    core.db_mutex.lockUncancelable(io);
-    defer core.db_mutex.unlock(io);
+    const store = try core.getStore(record.username);
+    store.engine.writeLock();
+    defer store.engine.writeUnlock();
 
-    const db = try core.getDb(record.username);
+    var arena = std.heap.ArenaAllocator.init(store.allocator);
+    defer arena.deinit();
+    var aw: std.Io.Writer.Allocating = .init(arena.allocator());
+    try std.json.Stringify.value(record, .{ .emit_null_optional_fields = false }, &aw.writer);
 
-    const insert_sql =
-        \\INSERT OR REPLACE INTO photos (uuid, username, filename, extension, year, month, day, shooting_date, upload_date, width, height)
-        \\VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-    ;
-
-    var stmt: ?*core.sqlite3_stmt = null;
-    if (core.sqlite3_prepare_v2(db, insert_sql, -1, &stmt, null) != core.SQLITE_OK) {
-        return error.SqlitePrepareFailed;
-    }
-    defer _ = core.sqlite3_finalize(stmt);
-
-    // Bind parameters
-    _ = core.sqlite3_bind_text(stmt, 1, record.uuid.ptr, @intCast(record.uuid.len), core.SQLITE_TRANSIENT);
-    _ = core.sqlite3_bind_text(stmt, 2, record.username.ptr, @intCast(record.username.len), core.SQLITE_TRANSIENT);
-    _ = core.sqlite3_bind_text(stmt, 3, record.filename.ptr, @intCast(record.filename.len), core.SQLITE_TRANSIENT);
-    _ = core.sqlite3_bind_text(stmt, 4, record.extension.ptr, @intCast(record.extension.len), core.SQLITE_TRANSIENT);
-    _ = core.sqlite3_bind_text(stmt, 5, record.year.ptr, @intCast(record.year.len), core.SQLITE_TRANSIENT);
-    _ = core.sqlite3_bind_text(stmt, 6, record.month.ptr, @intCast(record.month.len), core.SQLITE_TRANSIENT);
-    _ = core.sqlite3_bind_text(stmt, 7, record.day.ptr, @intCast(record.day.len), core.SQLITE_TRANSIENT);
-
-    if (record.shooting_date) |sd| {
-        _ = core.sqlite3_bind_text(stmt, 8, sd.ptr, @intCast(sd.len), core.SQLITE_TRANSIENT);
-    } else {
-        _ = core.sqlite3_bind_null(stmt, 8);
-    }
-
-    _ = core.sqlite3_bind_text(stmt, 9, record.upload_date.ptr, @intCast(record.upload_date.len), core.SQLITE_TRANSIENT);
-
-    if (record.width) |w| {
-        _ = core.sqlite3_bind_int(stmt, 10, w);
-    } else {
-        _ = core.sqlite3_bind_null(stmt, 10);
-    }
-
-    if (record.height) |h| {
-        _ = core.sqlite3_bind_int(stmt, 11, h);
-    } else {
-        _ = core.sqlite3_bind_null(stmt, 11);
-    }
-
-    const rc = core.sqlite3_step(stmt);
-    if (rc != core.SQLITE_DONE) {
-        std.debug.print("Failed to insert photo: {s}\n", .{core.sqlite3_errmsg(db)});
-        return error.SqliteInsertFailed;
-    }
+    try store.commitWalAndApplyLocked(core.COL_PHOTOS, .insert, aw.written());
 }
 
 pub fn updatePhotoDimensions(username: []const u8, uuid: []const u8, width: i32, height: i32) !void {
-    const io = core.global_io orelse return error.DbNotInitialized;
-    core.db_mutex.lockUncancelable(io);
-    defer core.db_mutex.unlock(io);
+    const store = try core.getStore(username);
+    store.engine.writeLock();
+    defer store.engine.writeUnlock();
 
-    const db = try core.getDb(username);
+    const existing = store.photos.get(uuid) orelse return;
+    var updated = existing;
+    updated.width = width;
+    updated.height = height;
 
-    const sql = "UPDATE photos SET width = ?, height = ? WHERE uuid = ?;";
+    var arena = std.heap.ArenaAllocator.init(store.allocator);
+    defer arena.deinit();
+    var aw: std.Io.Writer.Allocating = .init(arena.allocator());
+    try std.json.Stringify.value(updated, .{ .emit_null_optional_fields = false }, &aw.writer);
 
-    var stmt: ?*core.sqlite3_stmt = null;
-    if (core.sqlite3_prepare_v2(db, sql, -1, &stmt, null) != core.SQLITE_OK) {
-        return error.SqlitePrepareFailed;
-    }
-    defer _ = core.sqlite3_finalize(stmt);
-
-    _ = core.sqlite3_bind_int(stmt, 1, width);
-    _ = core.sqlite3_bind_int(stmt, 2, height);
-    _ = core.sqlite3_bind_text(stmt, 3, uuid.ptr, @intCast(uuid.len), core.SQLITE_TRANSIENT);
-
-    const rc = core.sqlite3_step(stmt);
-    if (rc != core.SQLITE_DONE) {
-        std.debug.print("Failed to update photo dimensions: {s}\n", .{core.sqlite3_errmsg(db)});
-        return error.SqliteUpdateFailed;
-    }
+    try store.commitWalAndApplyLocked(core.COL_PHOTOS, .update, aw.written());
 }
 
 pub fn getPhotoLocation(uuid: []const u8, allocator: std.mem.Allocator) !?LocationRecord {
     const io = core.global_io orelse return error.DbNotInitialized;
-    core.db_mutex.lockUncancelable(io);
-    defer core.db_mutex.unlock(io);
 
     var dir = std.Io.Dir.cwd().openDir(io, core.global_db_dir, .{ .iterate = true }) catch return null;
     defer dir.close(io);
 
+    var seen = std.StringHashMap(void).init(allocator);
+    defer {
+        var k_it = seen.keyIterator();
+        while (k_it.next()) |k| allocator.free(k.*);
+        seen.deinit();
+    }
+
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
-        if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".db")) {
-            const username = entry.name[0 .. entry.name.len - 3];
-            const db = core.getDb(username) catch continue;
+        if (entry.kind != .file) continue;
 
-            const sql = "SELECT username, year, month, extension FROM photos WHERE uuid = ?;";
-            var stmt: ?*core.sqlite3_stmt = null;
-            if (core.sqlite3_prepare_v2(db, sql, -1, &stmt, null) != core.SQLITE_OK) continue;
-            defer _ = core.sqlite3_finalize(stmt);
+        const username: []const u8 = if (std.mem.endsWith(u8, entry.name, ".snap.json"))
+            entry.name[0 .. entry.name.len - ".snap.json".len]
+        else if (std.mem.endsWith(u8, entry.name, ".wal"))
+            entry.name[0 .. entry.name.len - ".wal".len]
+        else
+            continue;
 
-            _ = core.sqlite3_bind_text(stmt, 1, uuid.ptr, @intCast(uuid.len), core.SQLITE_TRANSIENT);
+        if (username.len == 0 or std.mem.eql(u8, username, "users")) continue;
+        if (seen.contains(username)) continue;
+        try seen.put(try allocator.dupe(u8, username), {});
 
-            const rc = core.sqlite3_step(stmt);
-            if (rc == core.SQLITE_ROW) {
-                const username_c = core.sqlite3_column_text(stmt, 0);
-                const year_c = core.sqlite3_column_text(stmt, 1);
-                const month_c = core.sqlite3_column_text(stmt, 2);
-                const extension_c = core.sqlite3_column_text(stmt, 3);
-
-                const username_len = core.sqlite3_column_bytes(stmt, 0);
-                const year_len = core.sqlite3_column_bytes(stmt, 1);
-                const month_len = core.sqlite3_column_bytes(stmt, 2);
-                const extension_len = core.sqlite3_column_bytes(stmt, 3);
-
-                return LocationRecord{
-                    .username = try allocator.dupe(u8, username_c[0..@intCast(username_len)]),
-                    .year = try allocator.dupe(u8, year_c[0..@intCast(year_len)]),
-                    .month = try allocator.dupe(u8, month_c[0..@intCast(month_len)]),
-                    .extension = try allocator.dupe(u8, extension_c[0..@intCast(extension_len)]),
-                };
-            }
+        if (try getPhotoLocationForUser(username, uuid, allocator)) |loc| {
+            return loc;
         }
     }
     return null;
 }
 
-/// Like getPhotoLocation but queries only the specified user's database.
+/// Like getPhotoLocation but queries only the specified user's store.
 /// This is O(1) instead of O(N users) and enforces ownership by design.
 pub fn getPhotoLocationForUser(username: []const u8, uuid: []const u8, allocator: std.mem.Allocator) !?LocationRecord {
-    const io = core.global_io orelse return error.DbNotInitialized;
-    core.db_mutex.lockUncancelable(io);
-    defer core.db_mutex.unlock(io);
+    const store = core.getStore(username) catch return null;
+    store.engine.readLock();
+    defer store.engine.readUnlock();
 
-    const db = core.getDb(username) catch return null;
+    const photo = store.photos.get(uuid) orelse return null;
 
-    const sql = "SELECT username, year, month, extension FROM photos WHERE uuid = ?;";
-    var stmt: ?*core.sqlite3_stmt = null;
-    if (core.sqlite3_prepare_v2(db, sql, -1, &stmt, null) != core.SQLITE_OK) return null;
-    defer _ = core.sqlite3_finalize(stmt);
+    const u_dup = try allocator.dupe(u8, photo.username);
+    errdefer allocator.free(u_dup);
+    const y_dup = try allocator.dupe(u8, photo.year);
+    errdefer allocator.free(y_dup);
+    const m_dup = try allocator.dupe(u8, photo.month);
+    errdefer allocator.free(m_dup);
+    const e_dup = try allocator.dupe(u8, photo.extension);
 
-    _ = core.sqlite3_bind_text(stmt, 1, uuid.ptr, @intCast(uuid.len), core.SQLITE_TRANSIENT);
-
-    const rc = core.sqlite3_step(stmt);
-    if (rc == core.SQLITE_ROW) {
-        const username_c = core.sqlite3_column_text(stmt, 0);
-        const year_c = core.sqlite3_column_text(stmt, 1);
-        const month_c = core.sqlite3_column_text(stmt, 2);
-        const extension_c = core.sqlite3_column_text(stmt, 3);
-
-        const username_len = core.sqlite3_column_bytes(stmt, 0);
-        const year_len = core.sqlite3_column_bytes(stmt, 1);
-        const month_len = core.sqlite3_column_bytes(stmt, 2);
-        const extension_len = core.sqlite3_column_bytes(stmt, 3);
-
-        return LocationRecord{
-            .username = try allocator.dupe(u8, username_c[0..@intCast(username_len)]),
-            .year = try allocator.dupe(u8, year_c[0..@intCast(year_len)]),
-            .month = try allocator.dupe(u8, month_c[0..@intCast(month_len)]),
-            .extension = try allocator.dupe(u8, extension_c[0..@intCast(extension_len)]),
-        };
-    }
-    return null;
+    return LocationRecord{
+        .username = u_dup,
+        .year = y_dup,
+        .month = m_dup,
+        .extension = e_dup,
+    };
 }
 
 pub fn getUserPhotos(username: []const u8, allocator: std.mem.Allocator) ![]PhotoRecord {
-    const io = core.global_io orelse return error.DbNotInitialized;
-    core.db_mutex.lockUncancelable(io);
-    defer core.db_mutex.unlock(io);
-
-    const db = try core.getDb(username);
-
-    const sql = "SELECT uuid, username, filename, extension, year, month, day, shooting_date, upload_date, width, height FROM photos WHERE username = ? ORDER BY COALESCE(shooting_date, upload_date) DESC, upload_date DESC;";
-
-    var stmt: ?*core.sqlite3_stmt = null;
-    if (core.sqlite3_prepare_v2(db, sql, -1, &stmt, null) != core.SQLITE_OK) {
-        return error.SqlitePrepareFailed;
-    }
-    defer _ = core.sqlite3_finalize(stmt);
-
-    _ = core.sqlite3_bind_text(stmt, 1, username.ptr, @intCast(username.len), core.SQLITE_TRANSIENT);
-
-    var list = std.ArrayList(PhotoRecord).empty;
-    errdefer {
-        for (list.items) |r| {
-            allocator.free(r.uuid);
-            allocator.free(r.username);
-            allocator.free(r.filename);
-            allocator.free(r.extension);
-            allocator.free(r.year);
-            allocator.free(r.month);
-            allocator.free(r.day);
-            if (r.shooting_date) |sd| allocator.free(sd);
-            allocator.free(r.upload_date);
-        }
-        list.deinit(allocator);
-    }
-
-    while (true) {
-        const rc = core.sqlite3_step(stmt);
-        if (rc == core.SQLITE_ROW) {
-            const uuid_c = core.sqlite3_column_text(stmt, 0);
-            const username_c = core.sqlite3_column_text(stmt, 1);
-            const filename_c = core.sqlite3_column_text(stmt, 2);
-            const extension_c = core.sqlite3_column_text(stmt, 3);
-            const year_c = core.sqlite3_column_text(stmt, 4);
-            const month_c = core.sqlite3_column_text(stmt, 5);
-            const day_c = core.sqlite3_column_text(stmt, 6);
-            const shooting_c = core.sqlite3_column_text(stmt, 7);
-            const upload_c = core.sqlite3_column_text(stmt, 8);
-
-            const uuid_len = core.sqlite3_column_bytes(stmt, 0);
-            const username_len = core.sqlite3_column_bytes(stmt, 1);
-            const filename_len = core.sqlite3_column_bytes(stmt, 2);
-            const extension_len = core.sqlite3_column_bytes(stmt, 3);
-            const year_len = core.sqlite3_column_bytes(stmt, 4);
-            const month_len = core.sqlite3_column_bytes(stmt, 5);
-            const day_len = core.sqlite3_column_bytes(stmt, 6);
-            const shooting_len = core.sqlite3_column_bytes(stmt, 7);
-            const upload_len = core.sqlite3_column_bytes(stmt, 8);
-
-            const is_null_width = core.sqlite3_column_type(stmt, 9) == core.SQLITE_NULL;
-            const width: ?i32 = if (is_null_width) null else core.sqlite3_column_int(stmt, 9);
-
-            const is_null_height = core.sqlite3_column_type(stmt, 10) == core.SQLITE_NULL;
-            const height: ?i32 = if (is_null_height) null else core.sqlite3_column_int(stmt, 10);
-
-            const shooting_date = if (shooting_c != null) try allocator.dupe(u8, shooting_c[0..@intCast(shooting_len)]) else null;
-
-            try list.append(allocator, PhotoRecord{
-                .uuid = try allocator.dupe(u8, uuid_c[0..@intCast(uuid_len)]),
-                .username = try allocator.dupe(u8, username_c[0..@intCast(username_len)]),
-                .filename = try allocator.dupe(u8, filename_c[0..@intCast(filename_len)]),
-                .extension = try allocator.dupe(u8, extension_c[0..@intCast(extension_len)]),
-                .year = try allocator.dupe(u8, year_c[0..@intCast(year_len)]),
-                .month = try allocator.dupe(u8, month_c[0..@intCast(month_len)]),
-                .day = try allocator.dupe(u8, day_c[0..@intCast(day_len)]),
-                .shooting_date = shooting_date,
-                .upload_date = try allocator.dupe(u8, upload_c[0..@intCast(upload_len)]),
-                .width = width,
-                .height = height,
-            });
-        } else if (rc == core.SQLITE_DONE) {
-            break;
-        } else {
-            std.debug.print("Failed to step getUserPhotos: {s}\n", .{core.sqlite3_errmsg(db)});
-            return error.SqliteSelectFailed;
-        }
-    }
-
-    return try list.toOwnedSlice(allocator);
+    return getUserPhotosFiltered(username, null, allocator);
 }
 
 pub fn getUserPhotoYears(username: []const u8, allocator: std.mem.Allocator) ![][]const u8 {
-    const io = core.global_io orelse return error.DbNotInitialized;
-    core.db_mutex.lockUncancelable(io);
-    defer core.db_mutex.unlock(io);
+    const store = try core.getStore(username);
+    store.engine.readLock();
+    defer store.engine.readUnlock();
 
-    const db = try core.getDb(username);
-
-    const sql = "SELECT DISTINCT year FROM photos WHERE username = ? ORDER BY year DESC;";
-
-    var stmt: ?*core.sqlite3_stmt = null;
-    if (core.sqlite3_prepare_v2(db, sql, -1, &stmt, null) != core.SQLITE_OK) {
-        return error.SqlitePrepareFailed;
-    }
-    defer _ = core.sqlite3_finalize(stmt);
-
-    _ = core.sqlite3_bind_text(stmt, 1, username.ptr, @intCast(username.len), core.SQLITE_TRANSIENT);
+    var unique = std.StringHashMap(void).init(allocator);
+    defer unique.deinit();
 
     var list = std.ArrayList([]const u8).empty;
     errdefer {
@@ -477,424 +442,131 @@ pub fn getUserPhotoYears(username: []const u8, allocator: std.mem.Allocator) ![]
         list.deinit(allocator);
     }
 
-    while (true) {
-        const rc = core.sqlite3_step(stmt);
-        if (rc == core.SQLITE_ROW) {
-            const year_c = core.sqlite3_column_text(stmt, 0);
-            const year_len = core.sqlite3_column_bytes(stmt, 0);
-            if (year_c) |yc| {
-                try list.append(allocator, try allocator.dupe(u8, yc[0..@intCast(year_len)]));
-            }
-        } else if (rc == core.SQLITE_DONE) {
-            break;
-        } else {
-            return error.SqliteSelectFailed;
+    var it = store.photos.valueIterator();
+    while (it.next()) |p| {
+        if (!std.mem.eql(u8, p.username, username)) continue;
+        if (!unique.contains(p.year)) {
+            const year_dup = try allocator.dupe(u8, p.year);
+            errdefer allocator.free(year_dup);
+            try unique.put(year_dup, {});
+            try list.append(allocator, year_dup);
         }
     }
+
+    std.mem.sort([]const u8, list.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .gt;
+        }
+    }.lessThan);
 
     return try list.toOwnedSlice(allocator);
 }
 
 pub fn getUserPhotosFiltered(username: []const u8, year_filter: ?[]const u8, allocator: std.mem.Allocator) ![]PhotoRecord {
-    const io = core.global_io orelse return error.DbNotInitialized;
-    core.db_mutex.lockUncancelable(io);
-    defer core.db_mutex.unlock(io);
+    const store = try core.getStore(username);
+    store.engine.readLock();
+    defer store.engine.readUnlock();
 
-    const db = try core.getDb(username);
-
-    const sql = if (year_filter) |yf|
-        if (std.mem.eql(u8, yf, "all"))
-            "SELECT uuid, username, filename, extension, year, month, day, shooting_date, upload_date, width, height FROM photos WHERE username = ? ORDER BY COALESCE(shooting_date, upload_date) DESC, upload_date DESC;"
-        else
-            "SELECT uuid, username, filename, extension, year, month, day, shooting_date, upload_date, width, height FROM photos WHERE username = ? AND year = ? ORDER BY COALESCE(shooting_date, upload_date) DESC, upload_date DESC;"
+    const filter_year: ?[]const u8 = if (year_filter) |yf|
+        if (std.mem.eql(u8, yf, "all")) null else yf
     else
-        "SELECT uuid, username, filename, extension, year, month, day, shooting_date, upload_date, width, height FROM photos WHERE username = ? ORDER BY COALESCE(shooting_date, upload_date) DESC, upload_date DESC;";
-
-    var stmt: ?*core.sqlite3_stmt = null;
-    if (core.sqlite3_prepare_v2(db, sql, -1, &stmt, null) != core.SQLITE_OK) {
-        return error.SqlitePrepareFailed;
-    }
-    defer _ = core.sqlite3_finalize(stmt);
-
-    _ = core.sqlite3_bind_text(stmt, 1, username.ptr, @intCast(username.len), core.SQLITE_TRANSIENT);
-    if (year_filter) |yf| {
-        if (!std.mem.eql(u8, yf, "all")) {
-            _ = core.sqlite3_bind_text(stmt, 2, yf.ptr, @intCast(yf.len), core.SQLITE_TRANSIENT);
-        }
-    }
+        null;
 
     var list = std.ArrayList(PhotoRecord).empty;
     errdefer {
-        for (list.items) |r| {
-            allocator.free(r.uuid);
-            allocator.free(r.username);
-            allocator.free(r.filename);
-            allocator.free(r.extension);
-            allocator.free(r.year);
-            allocator.free(r.month);
-            allocator.free(r.day);
-            if (r.shooting_date) |sd| allocator.free(sd);
-            allocator.free(r.upload_date);
-        }
+        for (list.items) |*r| r.deinit(allocator);
         list.deinit(allocator);
     }
 
-    while (true) {
-        const rc = core.sqlite3_step(stmt);
-        if (rc == core.SQLITE_ROW) {
-            const uuid_c = core.sqlite3_column_text(stmt, 0);
-            const username_c = core.sqlite3_column_text(stmt, 1);
-            const filename_c = core.sqlite3_column_text(stmt, 2);
-            const extension_c = core.sqlite3_column_text(stmt, 3);
-            const year_c = core.sqlite3_column_text(stmt, 4);
-            const month_c = core.sqlite3_column_text(stmt, 5);
-            const day_c = core.sqlite3_column_text(stmt, 6);
-            const shooting_c = core.sqlite3_column_text(stmt, 7);
-            const upload_c = core.sqlite3_column_text(stmt, 8);
-
-            const uuid_len = core.sqlite3_column_bytes(stmt, 0);
-            const username_len = core.sqlite3_column_bytes(stmt, 1);
-            const filename_len = core.sqlite3_column_bytes(stmt, 2);
-            const extension_len = core.sqlite3_column_bytes(stmt, 3);
-            const year_len = core.sqlite3_column_bytes(stmt, 4);
-            const month_len = core.sqlite3_column_bytes(stmt, 5);
-            const day_len = core.sqlite3_column_bytes(stmt, 6);
-            const shooting_len = core.sqlite3_column_bytes(stmt, 7);
-            const upload_len = core.sqlite3_column_bytes(stmt, 8);
-
-            const is_null_width = core.sqlite3_column_type(stmt, 9) == core.SQLITE_NULL;
-            const width: ?i32 = if (is_null_width) null else core.sqlite3_column_int(stmt, 9);
-
-            const is_null_height = core.sqlite3_column_type(stmt, 10) == core.SQLITE_NULL;
-            const height: ?i32 = if (is_null_height) null else core.sqlite3_column_int(stmt, 10);
-
-            const shooting_date = if (shooting_c != null) try allocator.dupe(u8, shooting_c[0..@intCast(shooting_len)]) else null;
-
-            try list.append(allocator, PhotoRecord{
-                .uuid = try allocator.dupe(u8, uuid_c[0..@intCast(uuid_len)]),
-                .username = try allocator.dupe(u8, username_c[0..@intCast(username_len)]),
-                .filename = try allocator.dupe(u8, filename_c[0..@intCast(filename_len)]),
-                .extension = try allocator.dupe(u8, extension_c[0..@intCast(extension_len)]),
-                .year = try allocator.dupe(u8, year_c[0..@intCast(year_len)]),
-                .month = try allocator.dupe(u8, month_c[0..@intCast(month_len)]),
-                .day = try allocator.dupe(u8, day_c[0..@intCast(day_len)]),
-                .shooting_date = shooting_date,
-                .upload_date = try allocator.dupe(u8, upload_c[0..@intCast(upload_len)]),
-                .width = width,
-                .height = height,
-            });
-        } else if (rc == core.SQLITE_DONE) {
-            break;
-        } else {
-            std.debug.print("Failed to step getUserPhotosFiltered: {s}\n", .{core.sqlite3_errmsg(db)});
-            return error.SqliteSelectFailed;
+    var it = store.photos.valueIterator();
+    while (it.next()) |p| {
+        if (!std.mem.eql(u8, p.username, username)) continue;
+        if (filter_year) |fy| {
+            if (!std.mem.eql(u8, p.year, fy)) continue;
         }
+        try list.append(allocator, try p.clone(allocator));
     }
 
+    std.mem.sort(PhotoRecord, list.items, {}, photoOrderDesc);
     return try list.toOwnedSlice(allocator);
 }
 
 pub fn insertPhotoExif(username: []const u8, record: PhotoExifRecord) !void {
-    @setEvalBranchQuota(10000);
-    const io = core.global_io orelse return error.DbNotInitialized;
-    core.db_mutex.lockUncancelable(io);
-    defer core.db_mutex.unlock(io);
+    const store = try core.getStore(username);
+    store.engine.writeLock();
+    defer store.engine.writeUnlock();
 
-    const db = try core.getDb(username);
+    var arena = std.heap.ArenaAllocator.init(store.allocator);
+    defer arena.deinit();
+    var aw: std.Io.Writer.Allocating = .init(arena.allocator());
+    try std.json.Stringify.value(record, .{ .emit_null_optional_fields = false }, &aw.writer);
 
-    const insert_sql = comptime blk: {
-        @setEvalBranchQuota(10000);
-        var cols: []const u8 = "INSERT OR REPLACE INTO photo_exif (uuid";
-        var vals: []const u8 = "VALUES (?";
-        for (std.meta.fieldNames(PhotoExifRecord)) |field_name| {
-            if (std.mem.eql(u8, field_name, "uuid")) continue;
-            cols = cols ++ ", \"" ++ field_name ++ "\"";
-            vals = vals ++ ", ?";
-        }
-        break :blk cols ++ ") " ++ vals ++ ");";
-    };
-
-    var stmt: ?*core.sqlite3_stmt = null;
-    if (core.sqlite3_prepare_v2(db, insert_sql, -1, &stmt, null) != core.SQLITE_OK) {
-        std.debug.print("Failed to prepare EXIF insert statement: {s}\n", .{core.sqlite3_errmsg(db)});
-        return error.SqlitePrepareFailed;
-    }
-    defer _ = core.sqlite3_finalize(stmt);
-
-    _ = core.sqlite3_bind_text(stmt, 1, record.uuid.ptr, @intCast(record.uuid.len), core.SQLITE_TRANSIENT);
-    
-    var idx: c_int = 2;
-    inline for (comptime std.meta.fieldNames(PhotoExifRecord)) |field_name| {
-        if (!comptime std.mem.eql(u8, field_name, "uuid")) {
-            const val_opt = @field(record, field_name);
-            if (val_opt) |val| {
-                _ = core.sqlite3_bind_text(stmt, idx, val.ptr, @intCast(val.len), core.SQLITE_TRANSIENT);
-            } else {
-                _ = core.sqlite3_bind_null(stmt, idx);
-            }
-            idx += 1;
-        }
-    }
-
-    const rc = core.sqlite3_step(stmt);
-    if (rc != core.SQLITE_DONE) {
-        std.debug.print("Failed to insert photo EXIF: {s}\n", .{core.sqlite3_errmsg(db)});
-        return error.SqliteInsertFailed;
-    }
+    try store.commitWalAndApplyLocked(core.COL_PHOTO_EXIF, .insert, aw.written());
 }
 
 pub fn getPhotoExif(username: []const u8, uuid: []const u8, allocator: std.mem.Allocator) !?PhotoExifRecord {
-    const io = core.global_io orelse return error.DbNotInitialized;
-    core.db_mutex.lockUncancelable(io);
-    defer core.db_mutex.unlock(io);
+    const store = try core.getStore(username);
+    store.engine.readLock();
+    defer store.engine.readUnlock();
 
-    const db = try core.getDb(username);
-
-    const select_sql = comptime blk: {
-        var q: []const u8 = "SELECT ";
-        var first = true;
-        for (std.meta.fieldNames(PhotoExifRecord)) |field_name| {
-            if (!first) q = q ++ ", ";
-            q = q ++ "\"" ++ field_name ++ "\"";
-            first = false;
-        }
-        break :blk q ++ " FROM photo_exif WHERE uuid = ?;";
-    };
-
-    var stmt: ?*core.sqlite3_stmt = null;
-    if (core.sqlite3_prepare_v2(db, select_sql, -1, &stmt, null) != core.SQLITE_OK) {
-        return error.SqlitePrepareFailed;
-    }
-    defer _ = core.sqlite3_finalize(stmt);
-
-    _ = core.sqlite3_bind_text(stmt, 1, uuid.ptr, @intCast(uuid.len), core.SQLITE_TRANSIENT);
-
-    const rc = core.sqlite3_step(stmt);
-    if (rc == core.SQLITE_ROW) {
-        var record: PhotoExifRecord = undefined;
-        var idx: c_int = 0;
-        inline for (comptime std.meta.fieldNames(PhotoExifRecord)) |field_name| {
-            if (comptime std.mem.eql(u8, field_name, "uuid")) {
-                if (core.sqlite3_column_type(stmt, idx) == core.SQLITE_NULL) {
-                    return error.MissingUuid;
-                } else {
-                    const text_ptr = core.sqlite3_column_text(stmt, idx);
-                    const text_len = core.sqlite3_column_bytes(stmt, idx);
-                    if (text_ptr != null) {
-                        @field(record, field_name) = try allocator.dupe(u8, text_ptr[0..@intCast(text_len)]);
-                    } else {
-                        return error.MissingUuid;
-                    }
-                }
-            } else {
-                if (core.sqlite3_column_type(stmt, idx) == core.SQLITE_NULL) {
-                    @field(record, field_name) = null;
-                } else {
-                    const text_ptr = core.sqlite3_column_text(stmt, idx);
-                    const text_len = core.sqlite3_column_bytes(stmt, idx);
-                    if (text_ptr != null) {
-                        @field(record, field_name) = try allocator.dupe(u8, text_ptr[0..@intCast(text_len)]);
-                    } else {
-                        @field(record, field_name) = null;
-                    }
-                }
-            }
-            idx += 1;
-        }
-        return record;
-    }
-
-    return null;
+    return try store.photo_exif.getCloned(allocator, uuid);
 }
 
 pub fn insertVideoMetadata(username: []const u8, record: VideoMetadataRecord) !void {
-    @setEvalBranchQuota(10000);
-    const io = core.global_io orelse return error.DbNotInitialized;
-    core.db_mutex.lockUncancelable(io);
-    defer core.db_mutex.unlock(io);
+    const store = try core.getStore(username);
+    store.engine.writeLock();
+    defer store.engine.writeUnlock();
 
-    const db = try core.getDb(username);
+    var arena = std.heap.ArenaAllocator.init(store.allocator);
+    defer arena.deinit();
+    var aw: std.Io.Writer.Allocating = .init(arena.allocator());
+    try std.json.Stringify.value(record, .{ .emit_null_optional_fields = false }, &aw.writer);
 
-    const insert_sql = comptime blk: {
-        @setEvalBranchQuota(10000);
-        var cols: []const u8 = "INSERT OR REPLACE INTO video_metadata (uuid";
-        var vals: []const u8 = "VALUES (?";
-        for (std.meta.fieldNames(VideoMetadataRecord)) |field_name| {
-            if (std.mem.eql(u8, field_name, "uuid")) continue;
-            cols = cols ++ ", \"" ++ field_name ++ "\"";
-            vals = vals ++ ", ?";
-        }
-        break :blk cols ++ ") " ++ vals ++ ");";
-    };
-
-    var stmt: ?*core.sqlite3_stmt = null;
-    if (core.sqlite3_prepare_v2(db, insert_sql, -1, &stmt, null) != core.SQLITE_OK) {
-        std.debug.print("Failed to prepare VideoMetadata insert statement: {s}\n", .{core.sqlite3_errmsg(db)});
-        return error.SqlitePrepareFailed;
-    }
-    defer _ = core.sqlite3_finalize(stmt);
-
-    _ = core.sqlite3_bind_text(stmt, 1, record.uuid.ptr, @intCast(record.uuid.len), core.SQLITE_TRANSIENT);
-    
-    var idx: c_int = 2;
-    inline for (comptime std.meta.fieldNames(VideoMetadataRecord)) |field_name| {
-        if (!comptime std.mem.eql(u8, field_name, "uuid")) {
-            const val_opt = @field(record, field_name);
-            if (val_opt) |val| {
-                _ = core.sqlite3_bind_text(stmt, idx, val.ptr, @intCast(val.len), core.SQLITE_TRANSIENT);
-            } else {
-                _ = core.sqlite3_bind_null(stmt, idx);
-            }
-            idx += 1;
-        }
-    }
-
-    const rc = core.sqlite3_step(stmt);
-    if (rc != core.SQLITE_DONE) {
-        std.debug.print("Failed to insert video metadata: {s}\n", .{core.sqlite3_errmsg(db)});
-        return error.SqliteInsertFailed;
-    }
+    try store.commitWalAndApplyLocked(core.COL_VIDEO_META, .insert, aw.written());
 }
 
 pub fn getVideoMetadata(username: []const u8, uuid: []const u8, allocator: std.mem.Allocator) !?VideoMetadataRecord {
-    const io = core.global_io orelse return error.DbNotInitialized;
-    core.db_mutex.lockUncancelable(io);
-    defer core.db_mutex.unlock(io);
+    const store = try core.getStore(username);
+    store.engine.readLock();
+    defer store.engine.readUnlock();
 
-    const db = try core.getDb(username);
-
-    const query_sql = comptime blk: {
-        @setEvalBranchQuota(10000);
-        var q: []const u8 = "SELECT uuid";
-        for (std.meta.fieldNames(VideoMetadataRecord)) |field_name| {
-            if (std.mem.eql(u8, field_name, "uuid")) continue;
-            q = q ++ ", \"" ++ field_name ++ "\"";
-        }
-        break :blk q ++ " FROM video_metadata WHERE uuid = ?;";
-    };
-
-    var stmt: ?*core.sqlite3_stmt = null;
-    if (core.sqlite3_prepare_v2(db, query_sql, -1, &stmt, null) != core.SQLITE_OK) {
-        std.debug.print("Failed to prepare VideoMetadata select statement: {s}\n", .{core.sqlite3_errmsg(db)});
-        return error.SqlitePrepareFailed;
-    }
-    defer _ = core.sqlite3_finalize(stmt);
-
-    _ = core.sqlite3_bind_text(stmt, 1, uuid.ptr, @intCast(uuid.len), core.SQLITE_TRANSIENT);
-
-    if (core.sqlite3_step(stmt) == core.SQLITE_ROW) {
-        var record: VideoMetadataRecord = undefined;
-        
-        inline for (comptime std.meta.fieldNames(VideoMetadataRecord)) |field_name| {
-            if (comptime !std.mem.eql(u8, field_name, "uuid")) {
-                @field(record, field_name) = null;
-            }
-        }
-
-        var idx: c_int = 0;
-        inline for (comptime std.meta.fieldNames(VideoMetadataRecord)) |field_name| {
-            if (comptime std.mem.eql(u8, field_name, "uuid")) {
-                const text_ptr = core.sqlite3_column_text(stmt, idx);
-                const text_len = core.sqlite3_column_bytes(stmt, idx);
-                if (text_ptr != null) {
-                    record.uuid = try allocator.dupe(u8, text_ptr[0..@intCast(text_len)]);
-                }
-            } else {
-                if (core.sqlite3_column_type(stmt, idx) != core.SQLITE_NULL) {
-                    const text_ptr = core.sqlite3_column_text(stmt, idx);
-                    const text_len = core.sqlite3_column_bytes(stmt, idx);
-                    if (text_ptr != null) {
-                        @field(record, field_name) = try allocator.dupe(u8, text_ptr[0..@intCast(text_len)]);
-                    } else {
-                        @field(record, field_name) = null;
-                    }
-                }
-            }
-            idx += 1;
-        }
-        return record;
-    }
-
-    return null;
+    return try store.video_metadata.getCloned(allocator, uuid);
 }
 
 pub fn deletePhoto(username: []const u8, uuid: []const u8) !void {
-    const io = core.global_io orelse return error.DbNotInitialized;
-    core.db_mutex.lockUncancelable(io);
-    defer core.db_mutex.unlock(io);
+    const store = try core.getStore(username);
+    store.engine.writeLock();
+    defer store.engine.writeUnlock();
 
-    const db = try core.getDb(username);
-
-    const delete_sql = "DELETE FROM photos WHERE uuid = ?;";
-
-    var stmt: ?*core.sqlite3_stmt = null;
-    if (core.sqlite3_prepare_v2(db, delete_sql, -1, &stmt, null) != core.SQLITE_OK) {
-        return error.SqlitePrepareFailed;
-    }
-    defer _ = core.sqlite3_finalize(stmt);
-
-    _ = core.sqlite3_bind_text(stmt, 1, uuid.ptr, @intCast(uuid.len), core.SQLITE_TRANSIENT);
-
-    const rc = core.sqlite3_step(stmt);
-    if (rc != core.SQLITE_DONE) {
-        std.debug.print("Failed to delete photo: {s}\n", .{core.sqlite3_errmsg(db)});
-        return error.SqliteDeleteFailed;
-    }
+    try store.commitWalAndApplyLocked(core.COL_PHOTOS, .delete, uuid);
 }
 
 pub fn updatePhotoDate(username: []const u8, uuid: []const u8, year: []const u8, month: []const u8, day: []const u8, shooting_date: []const u8) !void {
-    const io = core.global_io orelse return error.DbNotInitialized;
-    core.db_mutex.lockUncancelable(io);
-    defer core.db_mutex.unlock(io);
+    const store = try core.getStore(username);
+    store.engine.writeLock();
+    defer store.engine.writeUnlock();
 
-    const db = try core.getDb(username);
+    const existing = store.photos.get(uuid) orelse return;
+    var updated = existing;
+    updated.year = year;
+    updated.month = month;
+    updated.day = day;
+    updated.shooting_date = shooting_date;
 
-    const update_sql = "UPDATE photos SET year = ?, month = ?, day = ?, shooting_date = ? WHERE uuid = ?;";
+    var arena = std.heap.ArenaAllocator.init(store.allocator);
+    defer arena.deinit();
+    var aw: std.Io.Writer.Allocating = .init(arena.allocator());
+    try std.json.Stringify.value(updated, .{ .emit_null_optional_fields = false }, &aw.writer);
 
-    var stmt: ?*core.sqlite3_stmt = null;
-    if (core.sqlite3_prepare_v2(db, update_sql, -1, &stmt, null) != core.SQLITE_OK) {
-        return error.SqlitePrepareFailed;
-    }
-    defer _ = core.sqlite3_finalize(stmt);
-
-    _ = core.sqlite3_bind_text(stmt, 1, year.ptr, @intCast(year.len), core.SQLITE_TRANSIENT);
-    _ = core.sqlite3_bind_text(stmt, 2, month.ptr, @intCast(month.len), core.SQLITE_TRANSIENT);
-    _ = core.sqlite3_bind_text(stmt, 3, day.ptr, @intCast(day.len), core.SQLITE_TRANSIENT);
-    _ = core.sqlite3_bind_text(stmt, 4, shooting_date.ptr, @intCast(shooting_date.len), core.SQLITE_TRANSIENT);
-    _ = core.sqlite3_bind_text(stmt, 5, uuid.ptr, @intCast(uuid.len), core.SQLITE_TRANSIENT);
-
-    const rc = core.sqlite3_step(stmt);
-    if (rc != core.SQLITE_DONE) {
-        std.debug.print("Failed to update photo date: {s}\n", .{core.sqlite3_errmsg(db)});
-        return error.SqliteUpdateFailed;
-    }
+    try store.commitWalAndApplyLocked(core.COL_PHOTOS, .update, aw.written());
 }
 
 pub fn getPhotoDate(username: []const u8, uuid: []const u8, allocator: std.mem.Allocator) !?[]const u8 {
-    const io = core.global_io orelse return error.DbNotInitialized;
-    core.db_mutex.lockUncancelable(io);
-    defer core.db_mutex.unlock(io);
+    const store = try core.getStore(username);
+    store.engine.readLock();
+    defer store.engine.readUnlock();
 
-    const db = try core.getDb(username);
-
-    const sql = "SELECT COALESCE(shooting_date, upload_date) FROM photos WHERE uuid = ?;";
-
-    var stmt: ?*core.sqlite3_stmt = null;
-    if (core.sqlite3_prepare_v2(db, sql, -1, &stmt, null) != core.SQLITE_OK) {
-        return error.SqlitePrepareFailed;
-    }
-    defer _ = core.sqlite3_finalize(stmt);
-
-    _ = core.sqlite3_bind_text(stmt, 1, uuid.ptr, @intCast(uuid.len), core.SQLITE_TRANSIENT);
-
-    const rc = core.sqlite3_step(stmt);
-    if (rc == core.SQLITE_ROW) {
-        const date_c = core.sqlite3_column_text(stmt, 0);
-        const date_len = core.sqlite3_column_bytes(stmt, 0);
-        if (date_c != null) {
-            return try allocator.dupe(u8, date_c[0..@intCast(date_len)]);
-        }
-    }
-    return null;
+    const photo = store.photos.get(uuid) orelse return null;
+    const date_str = photo.shooting_date orelse photo.upload_date;
+    return try allocator.dupe(u8, date_str);
 }
-

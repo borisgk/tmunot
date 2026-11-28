@@ -1,3 +1,4 @@
+const std = @import("std");
 const core = @import("db/core.zig");
 const photos = @import("db/photos.zig");
 const albums = @import("db/albums.zig");
@@ -7,7 +8,17 @@ pub const write_queue = @import("db/write_queue.zig");
 // From core
 pub const init = core.init;
 pub const deinit = core.deinit;
-pub const sqlite3 = core.sqlite3;
+
+pub fn flushAllIfDirty() usize {
+    var count: usize = 0;
+    const users_flushed = users.flushUsersIfDirty() catch |err| blk: {
+        std.debug.print("[zembed] failed to flush users snapshot: {}\n", .{err});
+        break :blk false;
+    };
+    if (users_flushed) count += 1;
+    count += core.flushAllUserStoresIfDirty();
+    return count;
+}
 
 // From photos
 pub const PhotoRecord = photos.PhotoRecord;
@@ -55,3 +66,7 @@ pub const getUsers = users.getUsers;
 pub const pushDbInsertPhoto         = write_queue.pushInsertPhoto;
 pub const pushDbInsertPhotoExif     = write_queue.pushInsertPhotoExif;
 pub const pushDbInsertVideoMetadata = write_queue.pushInsertVideoMetadata;
+
+test {
+    _ = @import("db/zembed_test.zig");
+}

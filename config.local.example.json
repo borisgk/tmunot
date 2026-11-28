@@ -1,0 +1,6 @@
+{
+    "originals_dir": "/path/to/your/originals",
+    "data_dir": "./.local",
+    "listen_addr": "127.0.0.1:3001",
+    "secure_cookies": false
+}

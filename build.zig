@@ -10,6 +10,12 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     options.addOption([]const u8, "version", app_version);
 
+    const zembed_dep = b.dependency("zembed", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const zembed_mod = zembed_dep.module("zembed");
+
     const exe = b.addExecutable(.{
         .name = "tmunot",
         .root_module = b.createModule(.{
@@ -20,11 +26,11 @@ pub fn build(b: *std.Build) void {
         }),
     });
     exe.root_module.addOptions("build_options", options);
+    exe.root_module.addImport("zembed", zembed_mod);
 
     // Link dynamic system libraries directly
     exe.root_module.linkSystemLibrary("vips", .{});
     exe.root_module.linkSystemLibrary("exif", .{});
-    exe.root_module.linkSystemLibrary("sqlite3", .{});
 
     b.installArtifact(exe);
 
@@ -43,9 +49,9 @@ pub fn build(b: *std.Build) void {
         }),
     });
     exe_unit_tests.root_module.addOptions("build_options", options);
+    exe_unit_tests.root_module.addImport("zembed", zembed_mod);
     exe_unit_tests.root_module.linkSystemLibrary("vips", .{});
     exe_unit_tests.root_module.linkSystemLibrary("exif", .{});
-    exe_unit_tests.root_module.linkSystemLibrary("sqlite3", .{});
 
     const run_exe_unit_tests = b.addRunArtifact(exe_unit_tests);
 

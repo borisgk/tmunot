@@ -10,6 +10,9 @@ const db = @import("db.zig");
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
 
+    var config_path_arg: ?[]const u8 = null;
+    var overrides: config_mod.CliOverrides = .{};
+
     var args_it = init.minimal.args.iterate();
     _ = args_it.next();
     while (args_it.next()) |arg| {
@@ -19,10 +22,156 @@ pub fn main(init: std.process.Init) !void {
             try stdout_writer.interface.print("tmunot {s}\n", .{build_options.version});
             try stdout_writer.interface.flush();
             return;
+        } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            var stdout_buf: [1024]u8 = undefined;
+            var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buf);
+            try stdout_writer.interface.writeAll(
+                \\Usage: tmunot [options]
+                \\
+                \\Options:
+                \\  -c, --config <path>         Path to config.json (default: ./config.json, then /etc/tmunot/config.json)
+                \\      --originals-dir <path>  Directory for original photos/videos (required if not set in config)
+                \\      --data-dir <path>       Directory for databases, secrets, avatars, and previews (default: /var/lib/tmunot)
+                \\      --listen <host:port>    Listen address (default: 0.0.0.0:3001)
+                \\      --port <port>           Listen on 127.0.0.1:<port> (convenience for local testing)
+                \\      --insecure-cookies      Omit Secure flag on auth cookies (for plain HTTP localhost testing)
+                \\  -v, --version               Print version and exit
+                \\  -h, --help                  Show this help and exit
+                \\
+            );
+            try stdout_writer.interface.flush();
+            return;
+        } else if (std.mem.eql(u8, arg, "--config") or std.mem.eql(u8, arg, "-c")) {
+            config_path_arg = args_it.next() orelse {
+                std.debug.print("Error: {s} requires a path argument.\n", .{arg});
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, arg, "--originals-dir")) {
+            overrides.originals_dir = args_it.next() orelse {
+                std.debug.print("Error: --originals-dir requires a path argument.\n", .{});
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, arg, "--data-dir")) {
+            overrides.data_dir = args_it.next() orelse {
+                std.debug.print("Error: --data-dir requires a path argument.\n", .{});
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, arg, "--listen")) {
+            overrides.listen_addr = args_it.next() orelse {
+                std.debug.print("Error: --listen requires a host:port argument.\n", .{});
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, arg, "--port")) {
+            const port_str = args_it.next() orelse {
+                std.debug.print("Error: --port requires a port number.\n", .{});
+                std.process.exit(1);
+            };
+            overrides.port = std.fmt.parseInt(u16, port_str, 10) catch {
+                std.debug.print("Error: invalid port '{s}'.\n", .{port_str});
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, arg, "--insecure-cookies")) {
+            overrides.insecure_cookies = true;
+        } else {
+            std.debug.print("Error: unknown argument '{s}'. Run with --help for usage.\n", .{arg});
+            std.process.exit(1);
         }
     }
 
     std.debug.print("Starting tmunot {s}\n", .{build_options.version});
+
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    // 1. Load config: explicit --config, otherwise ./config.json then /etc/tmunot/config.json,
+    //    or pure CLI defaults if --originals-dir was passed without a config file.
+    var config: config_mod.Config = undefined;
+    var path_to_free: ?[]const u8 = null;
+    defer if (path_to_free) |p| allocator.free(p);
+
+    if (config_path_arg) |explicit_path| {
+        config = config_mod.loadConfig(allocator, io, explicit_path, overrides) catch |err| {
+            printConfigError(explicit_path, err);
+            std.process.exit(1);
+        };
+        const dupe_path = try allocator.dupe(u8, explicit_path);
+        path_to_free = dupe_path;
+        config_mod.resolved_config_path = dupe_path;
+        std.debug.print("Loaded config from: {s}\n", .{explicit_path});
+    } else {
+        const config_paths = [_][]const u8{
+            "config.json",
+            "/etc/tmunot/config.json",
+        };
+        var loaded = false;
+        for (config_paths) |path| {
+            if (config_mod.loadConfig(allocator, io, path, overrides)) |cfg| {
+                config = cfg;
+                const dupe_path = try allocator.dupe(u8, path);
+                path_to_free = dupe_path;
+                config_mod.resolved_config_path = dupe_path;
+                std.debug.print("Loaded config from: {s}\n", .{path});
+                loaded = true;
+                break;
+            } else |err| {
+                if (err == error.FileNotFound) {
+                    continue;
+                }
+                printConfigError(path, err);
+                std.process.exit(1);
+            }
+        }
+
+        if (!loaded) {
+            if (overrides.originals_dir != null) {
+                config = config_mod.defaultConfig(allocator, overrides) catch |err| {
+                    std.debug.print("Error resolving CLI config: {}\n", .{err});
+                    std.process.exit(1);
+                };
+                std.debug.print("Using CLI configuration (no config.json found).\n", .{});
+            } else {
+                std.debug.print(
+                    "Error: No config.json found in ./config.json or /etc/tmunot/config.json.\n" ++
+                    "Copy config.local.example.json to config.json, or pass --originals-dir <path> --data-dir ./.local --port 3001 --insecure-cookies.\n",
+                    .{},
+                );
+                std.process.exit(1);
+            }
+        }
+    }
+    defer config.deinit(allocator);
+
+    // 2. Verify originals_dir exists and is writable (never silently create a missing mountpoint)
+    const cwd = std.Io.Dir.cwd();
+    {
+        var orig_dir = cwd.openDir(io, config.originals_dir, .{}) catch |err| {
+            std.debug.print("Error: originals_dir '{s}' is not accessible: {}\n", .{ config.originals_dir, err });
+            std.debug.print("Please create or mount the directory and check permissions.\n", .{});
+            std.process.exit(1);
+        };
+        orig_dir.close(io);
+        cwd.access(io, config.originals_dir, .{ .write = true }) catch |err| {
+            std.debug.print("Error: originals_dir '{s}' is not writable: {}\n", .{ config.originals_dir, err });
+            std.process.exit(1);
+        };
+    }
+
+    // 3. Ensure app-managed state directories exist
+    const managed_dirs = [_][]const u8{
+        config.data_dir,
+        config.db_dir,
+        config.avatars_dir,
+        config.previews_dir,
+        config.thumbnails_dir,
+        config.hover_previews_dir,
+    };
+    for (managed_dirs) |dir_path| {
+        cwd.createDirPath(io, dir_path) catch |err| {
+            std.debug.print("Error: failed to create directory '{s}': {}\n", .{ dir_path, err });
+            std.process.exit(1);
+        };
+    }
 
     if (vips.vips_init("tmunot") != 0) {
         std.debug.print("Failed to initialize libvips\n", .{});
@@ -30,61 +179,15 @@ pub fn main(init: std.process.Init) !void {
     }
     defer vips.vips_shutdown();
 
-    var gpa = std.heap.DebugAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+    std.debug.print("Originals dir: {s}\n", .{config.originals_dir});
+    std.debug.print("Data dir: {s} (db: {s})\n", .{ config.data_dir, config.db_dir });
+    std.debug.print("Quality: {d}, Preview: {d}px, Thumbnail: {d}px\n", .{
+        config.quality,
+        config.preview_max_size,
+        config.thumbnail_max_size,
+    });
 
-
-
-    // 1. Load config
-    const config_paths = [_][]const u8{
-        "/etc/tmunot/config.json",
-        "config.json",
-    };
-    var config: config_mod.Config = undefined;
-    var loaded = false;
-    var path_to_free: ?[]const u8 = null;
-    defer if (path_to_free) |p| allocator.free(p);
-
-    for (config_paths) |path| {
-        if (config_mod.loadConfig(allocator, io, path)) |cfg| {
-            config = cfg;
-            const dupe_path = try allocator.dupe(u8, path);
-            path_to_free = dupe_path;
-            config_mod.resolved_config_path = dupe_path;
-            std.debug.print("Loaded config from: {s}\n", .{path});
-            loaded = true;
-            break;
-        } else |err| {
-            if (err == error.FileNotFound) {
-                continue;
-            }
-            std.debug.print("Error loading config from {s}: {}\n", .{ path, err });
-            return err;
-        }
-    }
-
-    if (!loaded) {
-        std.debug.print("Error: Configuration file config.json not found in /etc/tmunot/config.json or the current working directory.\n", .{});
-        std.process.exit(1);
-    }
-    defer allocator.free(config.backend);
-    defer allocator.free(config.db_dir);
-    defer allocator.free(config.originals_dir);
-    defer allocator.free(config.previews_dir);
-    defer allocator.free(config.thumbnails_dir);
-    defer allocator.free(config.hover_previews_dir);
-    defer {
-        for (config.outputs) |out| {
-            allocator.free(out.name);
-        }
-        allocator.free(config.outputs);
-    }
-
-    std.debug.print("Using backend: {s}\n", .{config.backend});
-    std.debug.print("Quality: {d}, Outputs: {d}\n", .{ config.quality, config.outputs.len });
-
-    // Initialize DB
+    // 4. Initialize DB
     try db.init(allocator, io, config.db_dir);
     defer db.deinit();
 
@@ -93,86 +196,70 @@ pub fn main(init: std.process.Init) !void {
     // writes happen from within the correct io context and db_mutex works properly.
     try db.write_queue.startDrainFiber(io);
 
-    // Initialize AuthContext
-    var auth_ctx = try auth.AuthContext.init(allocator, io, "users.json");
+    // 5. Initialize AuthContext
+    var auth_ctx = try auth.AuthContext.init(allocator, io, config.db_dir, config.jwt_secret_path);
     defer auth_ctx.deinit();
 
-    // 3. Start background job processor
-    try processor.startQueueWorker(allocator, io, &config);
+    // Install SIGINT/SIGTERM handlers and start periodic snapshot flush + shutdown watcher
+    installSignalHandlers();
+    _ = io.async(maintenanceLoop, .{io});
 
-    try performOneTimeVideoMigration(allocator, io, &config);
+    // 6. Start background job processor
+    try processor.startQueueWorker(allocator, io, &config);
 
     // 7. Start web server
     try server.startServer(io, auth_ctx, config);
 }
 
-fn performOneTimeVideoMigration(allocator: std.mem.Allocator, io: std.Io, config: *const config_mod.Config) !void {
-    const marker_path = try std.fmt.allocPrint(allocator, "{s}/.tmunot_video_rotation_fixed", .{config.db_dir});
-    defer allocator.free(marker_path);
+var shutdown_requested = std.atomic.Value(bool).init(false);
 
-    const cwd = std.Io.Dir.cwd();
-    if (cwd.openFile(io, marker_path, .{})) |file| {
-        file.close(io);
-        return;
-    } else |_| {}
+fn handleShutdownSignal(_: std.posix.SIG) callconv(.c) void {
+    shutdown_requested.store(true, .release);
+}
 
-    std.debug.print("Starting one-time video update to fix rotation...\n", .{});
-    
-    const users = try db.getUsers(allocator);
-    defer {
-        for (users) |u| {
-            allocator.free(u.username);
-            allocator.free(u.password_hash);
-        }
-        allocator.free(users);
-    }
+fn installSignalHandlers() void {
+    const act = std.posix.Sigaction{
+        .handler = .{ .handler = handleShutdownSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(.INT, &act, null);
+    std.posix.sigaction(.TERM, &act, null);
+}
 
-    var count: usize = 0;
-    for (users) |user| {
-        const photos = try db.getUserPhotos(user.username, allocator);
-        defer {
-            for (photos) |p| {
-                allocator.free(p.uuid);
-                allocator.free(p.username);
-                allocator.free(p.filename);
-                allocator.free(p.extension);
-                allocator.free(p.year);
-                allocator.free(p.month);
-                allocator.free(p.day);
-                if (p.shooting_date) |sd| allocator.free(sd);
-                allocator.free(p.upload_date);
-            }
-            allocator.free(photos);
+fn maintenanceLoop(io: std.Io) void {
+    const tick_ms: i64 = 200;
+    const flush_interval_ticks: usize = 60 * 1000 / @as(usize, @intCast(tick_ms)); // 60s
+    var ticks: usize = 0;
+
+    while (true) {
+        io.sleep(std.Io.Duration.fromMilliseconds(tick_ms), .awake) catch {};
+
+        if (shutdown_requested.load(.acquire)) {
+            std.debug.print("Shutdown signal received, flushing zembed snapshots...\n", .{});
+            const flushed = db.flushAllIfDirty();
+            std.debug.print("Flushed {d} snapshot(s). Exiting cleanly.\n", .{flushed});
+            std.process.exit(0);
         }
 
-        for (photos) |p| {
-            if (std.ascii.eqlIgnoreCase(p.extension, "mp4") or std.ascii.eqlIgnoreCase(p.extension, "mov")) {
-                const job = try allocator.create(processor.FileJob);
-                job.* = processor.FileJob{
-                    .allocator = allocator,
-                    .uuid = try allocator.dupe(u8, p.uuid),
-                    .username = try allocator.dupe(u8, p.username),
-                    .year = try allocator.dupe(u8, p.year),
-                    .month = try allocator.dupe(u8, p.month),
-                    .day = try allocator.dupe(u8, p.day),
-                    .filename = try allocator.dupe(u8, p.filename),
-                    .extension = try allocator.dupe(u8, p.extension),
-                    .upload_date = try allocator.dupe(u8, p.upload_date),
-                    .quality = config.quality,
-                    .t_start = vips.getWallMillis(),
-                    .next = null,
-                };
-                processor.pushJob(job);
-                count += 1;
-            }
+        ticks += 1;
+        if (ticks >= flush_interval_ticks) {
+            ticks = 0;
+            _ = db.flushAllIfDirty();
         }
     }
+}
 
-    if (cwd.createFile(io, marker_path, .{})) |marker_file| {
-        marker_file.close(io);
-    } else |err| {
-        std.debug.print("Could not create marker file: {}\n", .{err});
+fn printConfigError(path: []const u8, err: anyerror) void {
+    if (err == error.MissingOriginalsDir) {
+        std.debug.print("Error: 'originals_dir' is required in {s} (or pass --originals-dir <path>).\n", .{path});
+    } else {
+        std.debug.print("Error loading config from {s}: {}\n", .{ path, err });
     }
+}
 
-    std.debug.print("One-time video update dispatched {d} videos to the background queue.\n", .{count});
+test {
+    _ = config_mod;
+    _ = server;
+    _ = db;
 }

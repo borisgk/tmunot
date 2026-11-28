@@ -181,9 +181,19 @@ pub fn processImage(job: *queue.FileJob, orig_path_ptr: *[]u8, t_start: f64) !vo
 
     var current_img: ?*vips.VipsImage = null;
 
-    for (queue.global_config.?.outputs, 0..) |target, idx| {
-        const base_dir = if (std.mem.eql(u8, target.name, "previews")) queue.global_config.?.previews_dir else queue.global_config.?.thumbnails_dir;
-        const target_dir = std.fmt.allocPrint(job.allocator, "{s}/{s}/{s}/{s}", .{ base_dir, job.username, job.year, job.month }) catch |err| {
+    const cfg = queue.global_config.?;
+    const OutputTarget = struct {
+        name: []const u8,
+        base_dir: []const u8,
+        max_size: i32,
+    };
+    const targets = [_]OutputTarget{
+        .{ .name = "previews", .base_dir = cfg.previews_dir, .max_size = cfg.preview_max_size },
+        .{ .name = "thumbnails", .base_dir = cfg.thumbnails_dir, .max_size = cfg.thumbnail_max_size },
+    };
+
+    for (targets, 0..) |target, idx| {
+        const target_dir = std.fmt.allocPrint(job.allocator, "{s}/{s}/{s}/{s}", .{ target.base_dir, job.username, job.year, job.month }) catch |err| {
             std.debug.print("Failed to format target directory: {}\n", .{err});
             continue;
         };
@@ -195,7 +205,7 @@ pub fn processImage(job: *queue.FileJob, orig_path_ptr: *[]u8, t_start: f64) !vo
             continue;
         };
 
-        // Construct final file path: photos/<username>/<target.name>/<year>/<month>/<uuid>.<ext>
+        // Construct final file path: <base_dir>/<username>/<year>/<month>/<uuid>.<ext>
         const output_path = std.fmt.allocPrint(job.allocator, "{s}/{s}.{s}", .{ target_dir, job.uuid, job.extension }) catch |err| {
             std.debug.print("Failed to format output path: {}\n", .{err});
             continue;
@@ -217,9 +227,9 @@ pub fn processImage(job: *queue.FileJob, orig_path_ptr: *[]u8, t_start: f64) !vo
                 file_buf.ptr,
                 file_buf.len,
                 &next_img,
-                @as(c_int, target.target_width),
+                @as(c_int, target.max_size),
                 "height",
-                @as(c_int, target.target_height),
+                @as(c_int, target.max_size),
                 "auto_rotate",
                 @as(c_int, 1),
                 @as(?*anyopaque, null),
@@ -243,9 +253,9 @@ pub fn processImage(job: *queue.FileJob, orig_path_ptr: *[]u8, t_start: f64) !vo
             const res = vips.vips_thumbnail_image(
                 current_img,
                 &next_img,
-                @as(c_int, target.target_width),
+                @as(c_int, target.max_size),
                 "height",
-                @as(c_int, target.target_height),
+                @as(c_int, target.max_size),
                 "auto_rotate",
                 @as(c_int, 1),
                 @as(?*anyopaque, null),

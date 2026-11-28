@@ -20,7 +20,7 @@ pub fn serveLoginError(req: *std.http.Server.Request, auth_ctx: *auth.AuthContex
     });
 }
 
-pub fn handleLogin(req: *std.http.Server.Request, auth_ctx: *auth.AuthContext, req_alloc: std.mem.Allocator, cookie_csrf: []const u8) !void {
+pub fn handleLogin(req: *std.http.Server.Request, auth_ctx: *auth.AuthContext, req_alloc: std.mem.Allocator, cookie_csrf: []const u8, secure_cookies: bool) !void {
     var buf: [1024]u8 = undefined;
     var r = req.readerExpectNone(&buf);
     const body_str = try r.allocRemaining(req_alloc, .limited(1024 * 1024));
@@ -54,7 +54,8 @@ pub fn handleLogin(req: *std.http.Server.Request, auth_ctx: *auth.AuthContext, r
     if (auth_ctx.verifyCredentials(form_username, form_password)) {
         const jwt = try auth_ctx.generateJwt(form_username);
         defer auth_ctx.allocator.free(jwt);
-        const cookie = try std.fmt.allocPrint(req_alloc, "token={s}; HttpOnly; Secure; SameSite=Lax; Path=/", .{jwt});
+        const secure_attr: []const u8 = if (secure_cookies) "; Secure" else "";
+        const cookie = try std.fmt.allocPrint(req_alloc, "token={s}; HttpOnly{s}; SameSite=Lax; Path=/", .{ jwt, secure_attr });
 
         try req.respond("", .{
             .status = .see_other,

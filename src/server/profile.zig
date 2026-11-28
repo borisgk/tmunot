@@ -1,9 +1,10 @@
 const std = @import("std");
 const auth = @import("../auth.zig");
+const config_mod = @import("../config.zig");
 const db = @import("../db.zig");
 const templates = @import("gallery/templates.zig");
 
-pub fn handleProfileApi(req: *std.http.Server.Request, io: std.Io, req_alloc: std.mem.Allocator, auth_ctx: *auth.AuthContext, username: []const u8, target: []const u8) !void {
+pub fn handleProfileApi(req: *std.http.Server.Request, io: std.Io, req_alloc: std.mem.Allocator, auth_ctx: *auth.AuthContext, config: config_mod.Config, username: []const u8, target: []const u8) !void {
     if (req.head.method == .GET and std.mem.eql(u8, target, "/api/profile-modal")) {
         const u_opt = try db.getUser(username, req_alloc);
         const u = u_opt orelse {
@@ -116,14 +117,14 @@ pub fn handleProfileApi(req: *std.http.Server.Request, io: std.Io, req_alloc: st
         }
 
         const cwd = std.Io.Dir.cwd();
-        cwd.createDirPath(io, "data/avatars") catch |err| {
+        cwd.createDirPath(io, config.avatars_dir) catch |err| {
             if (err != error.PathAlreadyExists) {
                 try req.respond("Internal Error", .{ .status = .internal_server_error });
                 return;
             }
         };
 
-        const file_path = try std.fmt.allocPrint(req_alloc, "data/avatars/{s}.{s}", .{ username, ext });
+        const file_path = try std.fmt.allocPrint(req_alloc, "{s}/{s}.{s}", .{ config.avatars_dir, username, ext });
         var file = try cwd.createFile(io, file_path, .{});
         defer file.close(io);
 

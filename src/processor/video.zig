@@ -300,12 +300,13 @@ pub fn processVideo(job: *queue.FileJob, orig_path_ptr: *[]u8) !void {
 
     var next_img: ?*vips.VipsImage = null;
 
+    const thumb_size = queue.global_config.?.thumbnail_max_size;
     const thumb_res = vips.vips_thumbnail(
         temp_frame_path_c.ptr,
         &next_img,
-        @as(c_int, 600),
+        @as(c_int, thumb_size),
         "height",
-        @as(c_int, 600),
+        @as(c_int, thumb_size),
         "auto_rotate",
         @as(c_int, 1),
         @as(?*anyopaque, null),
