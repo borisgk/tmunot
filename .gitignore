@@ -31,3 +31,4 @@ databases/
 *.db-wal
 zig-pkg/
 *.bak
+.DS_Store
