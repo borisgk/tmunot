@@ -3,6 +3,7 @@ const db = @import("../../db.zig");
 const server = @import("../../server.zig");
 const processor = @import("../../processor.zig");
 const config_mod = @import("../../config.zig");
+const storage = @import("../../storage.zig");
 
 extern "c" fn time(t: ?*i64) i64;
 pub fn serveStaticFile(allocator: std.mem.Allocator, req: *std.http.Server.Request, io: std.Io, is_authenticated: bool, username: ?[]const u8, config: config_mod.Config) !bool {
@@ -75,63 +76,83 @@ pub fn serveStaticFile(allocator: std.mem.Allocator, req: *std.http.Server.Reque
             }
         }
 
-        // Reconstruct local chronological user path: <base_dir>/<username>/<year>/<month>/<uuid>.<ext>
-        const is_video = std.mem.eql(u8, loc.?.extension, "mp4") or
-                         std.mem.eql(u8, loc.?.extension, "mov") or
-                         std.mem.eql(u8, loc.?.extension, "m4v") or
-                         std.mem.eql(u8, loc.?.extension, "webm") or
-                         std.mem.eql(u8, loc.?.extension, "avi");
-
+        const l = loc.?;
+        const is_video = storage.isVideoExtension(l.extension);
         const is_hover = std.mem.eql(u8, type_segment, "hover_previews");
-        const type_folder = if (std.mem.eql(u8, type_segment, "previews") and is_video)
-            @as([]const u8, "originals")
-        else
-            type_segment;
+        const is_thumb = std.mem.eql(u8, type_segment, "thumbnails");
+        const is_preview = std.mem.eql(u8, type_segment, "previews");
 
-        const file_ext = if (is_hover)
-            @as([]const u8, "mp4")
-        else if (std.mem.eql(u8, type_segment, "thumbnails") and is_video)
-            @as([]const u8, "jpg")
-        else
-            loc.?.extension;
+        // Resolve file with new sharded cache first, transparently falling back to legacy date-mirrored paths.
+        const OpenedMedia = struct {
+            file: std.Io.File,
+            mime_type: []const u8,
+        };
 
-        const base_dir = if (std.mem.eql(u8, type_folder, "originals")) config.originals_dir
-            else if (std.mem.eql(u8, type_folder, "previews")) config.previews_dir
-            else if (std.mem.eql(u8, type_folder, "thumbnails")) config.thumbnails_dir
-            else config.hover_previews_dir;
-
-        const full_path = try std.fmt.allocPrint(alloc, "{s}/{s}/{s}/{s}/{s}.{s}", .{
-            base_dir,
-            loc.?.username,
-            loc.?.year,
-            loc.?.month,
-            uuid,
-            file_ext,
-        });
-
-        var served_original_fallback = false;
-        var file = std.Io.Dir.cwd().openFile(io, full_path, .{}) catch |open_err| blk: {
-            // Optional-ffmpeg fallback: if a pre-transcoded hover preview doesn't exist,
-            // transparently serve the original video (with Range support) instead of 404.
-            if (is_hover and is_video and open_err == error.FileNotFound) {
-                const orig_fallback = try std.fmt.allocPrint(alloc, "{s}/{s}/{s}/{s}/{s}.{s}", .{
-                    config.originals_dir,
-                    loc.?.username,
-                    loc.?.year,
-                    loc.?.month,
-                    uuid,
-                    loc.?.extension,
-                });
-                served_original_fallback = true;
-                break :blk std.Io.Dir.cwd().openFile(io, orig_fallback, .{}) catch {
-                    try req.respond("Not Found", .{ .status = .not_found });
-                    return true;
-                };
+        const videoMime = struct {
+            fn forExt(ext: []const u8) []const u8 {
+                if (std.ascii.eqlIgnoreCase(ext, "mov")) return "video/quicktime";
+                if (std.ascii.eqlIgnoreCase(ext, "webm")) return "video/webm";
+                if (std.ascii.eqlIgnoreCase(ext, "avi")) return "video/x-msvideo";
+                return "video/mp4";
             }
+        }.forExt;
+
+        const opened: OpenedMedia = blk: {
+            const cwd = std.Io.Dir.cwd();
+            if (is_thumb) {
+                const cache_path = try storage.cacheThumbPath(alloc, config, uuid);
+                if (cwd.openFile(io, cache_path, .{})) |f| {
+                    break :blk .{ .file = f, .mime_type = "image/jpeg" };
+                } else |_| {}
+
+                const leg_path = try storage.legacyThumbPath(alloc, config, l.username, l.year, l.month, uuid, l.extension);
+                if (cwd.openFile(io, leg_path, .{})) |f| {
+                    const mime: []const u8 = if (!is_video and std.ascii.eqlIgnoreCase(l.extension, "png")) "image/png" else "image/jpeg";
+                    break :blk .{ .file = f, .mime_type = mime };
+                } else |_| {}
+            } else if (is_hover) {
+                const cache_path = try storage.cacheHoverPath(alloc, config, uuid);
+                if (cwd.openFile(io, cache_path, .{})) |f| {
+                    break :blk .{ .file = f, .mime_type = "video/mp4" };
+                } else |_| {}
+
+                const leg_path = try storage.legacyHoverPath(alloc, config, l.username, l.year, l.month, uuid);
+                if (cwd.openFile(io, leg_path, .{})) |f| {
+                    break :blk .{ .file = f, .mime_type = "video/mp4" };
+                } else |_| {}
+
+                if (is_video) {
+                    const orig_path = try storage.resolveOriginalPath(alloc, config, l.username, l.year, l.month, uuid, l.extension, l.storage_path);
+                    if (cwd.openFile(io, orig_path, .{})) |f| {
+                        break :blk .{ .file = f, .mime_type = videoMime(l.extension) };
+                    } else |_| {}
+                }
+            } else if (is_preview) {
+                if (is_video) {
+                    const orig_path = try storage.resolveOriginalPath(alloc, config, l.username, l.year, l.month, uuid, l.extension, l.storage_path);
+                    if (cwd.openFile(io, orig_path, .{})) |f| {
+                        break :blk .{ .file = f, .mime_type = videoMime(l.extension) };
+                    } else |_| {}
+                } else {
+                    const cache_path = try storage.cachePreviewPath(alloc, config, uuid);
+                    if (cwd.openFile(io, cache_path, .{})) |f| {
+                        break :blk .{ .file = f, .mime_type = "image/jpeg" };
+                    } else |_| {}
+
+                    const leg_path = try storage.legacyPreviewPath(alloc, config, l.username, l.year, l.month, uuid, l.extension);
+                    if (cwd.openFile(io, leg_path, .{})) |f| {
+                        const mime: []const u8 = if (std.ascii.eqlIgnoreCase(l.extension, "png")) "image/png" else "image/jpeg";
+                        break :blk .{ .file = f, .mime_type = mime };
+                    } else |_| {}
+                }
+            }
+
             try req.respond("Not Found", .{ .status = .not_found });
             return true;
         };
+        var file = opened.file;
         defer file.close(io);
+        const mime_type = opened.mime_type;
 
         const stat = file.stat(io) catch {
             try req.respond("Internal Error", .{ .status = .internal_server_error });
@@ -160,19 +181,6 @@ pub fn serveStaticFile(allocator: std.mem.Allocator, req: *std.http.Server.Reque
                 return true;
             }
         }
-
-        const is_png = std.mem.eql(u8, loc.?.extension, "png");
-        const mime_type = if (is_hover and !served_original_fallback)
-            @as([]const u8, "video/mp4")
-        else if ((std.mem.eql(u8, type_segment, "previews") or served_original_fallback) and is_video) blk: {
-            if (std.mem.eql(u8, loc.?.extension, "mov")) break :blk @as([]const u8, "video/quicktime");
-            if (std.mem.eql(u8, loc.?.extension, "webm")) break :blk @as([]const u8, "video/webm");
-            if (std.mem.eql(u8, loc.?.extension, "avi")) break :blk @as([]const u8, "video/x-msvideo");
-            break :blk @as([]const u8, "video/mp4");
-        } else if (is_png)
-            @as([]const u8, "image/png")
-        else
-            @as([]const u8, "image/jpeg");
 
         var start_byte: u64 = 0;
         var end_byte: u64 = if (stat.size > 0) stat.size - 1 else 0;
@@ -298,6 +306,25 @@ pub fn serveStaticFile(allocator: std.mem.Allocator, req: *std.http.Server.Reque
             return true;
         };
 
+        const etag_inner = try std.fmt.allocPrint(alloc, "av-{s}-{d}-{d}", .{ safe_filename, stat.mtime.toSeconds(), stat.size });
+        const etag_val = try std.fmt.allocPrint(alloc, "\"{s}\"", .{etag_inner});
+        var av_hdr = req.iterateHeaders();
+        while (av_hdr.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "if-none-match")) {
+                const clean = std.mem.trim(u8, h.value, " \"");
+                if (std.mem.eql(u8, clean, etag_inner)) {
+                    try req.respond("", .{
+                        .status = .not_modified,
+                        .extra_headers = &.{
+                            .{ .name = "Cache-Control", .value = "public, max-age=3600, must-revalidate" },
+                            .{ .name = "ETag", .value = etag_val },
+                        },
+                    });
+                    return true;
+                }
+            }
+        }
+
         var mime_type: []const u8 = "image/jpeg";
         if (std.mem.endsWith(u8, safe_filename, ".png")) mime_type = "image/png"
         else if (std.mem.endsWith(u8, safe_filename, ".webp")) mime_type = "image/webp";
@@ -308,7 +335,8 @@ pub fn serveStaticFile(allocator: std.mem.Allocator, req: *std.http.Server.Reque
             .respond_options = .{
                 .extra_headers = &.{
                     .{ .name = "Content-Type", .value = mime_type },
-                    .{ .name = "Cache-Control", .value = "public, max-age=31536000" },
+                    .{ .name = "Cache-Control", .value = "public, max-age=3600, must-revalidate" },
+                    .{ .name = "ETag", .value = etag_val },
                 },
             },
         }) catch return true;

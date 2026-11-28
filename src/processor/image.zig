@@ -4,13 +4,12 @@ const imaging = @import("../imaging.zig");
 const logger = @import("../logger.zig");
 const db = @import("../db.zig");
 const exif = @import("../exif.zig");
+const storage = @import("../storage.zig");
 const queue = @import("queue.zig");
-const media = @import("media.zig");
-
-extern "c" fn rename(old: [*c]const u8, new: [*c]const u8) c_int;
 
 pub fn processImage(job: *queue.FileJob, orig_path_ptr: *[]u8, t_start: f64) !void {
     const io = queue.global_io orelse return error.NoGlobalIo;
+    const cfg = queue.global_config.?.*;
     var orig_path = orig_path_ptr.*;
 
     // Read the original file into memory once for EXIF + preview/thumbnail generation
@@ -53,74 +52,49 @@ pub fn processImage(job: *queue.FileJob, orig_path_ptr: *[]u8, t_start: f64) !vo
     }
     const metadata = exif_both.metadata;
 
-    // If a shooting date exists, use it to organize folder paths and DB entries (Year/Month)
+    // Fallback relocation only if upload didn't already place it at its final shooting-date storage_path
     if (metadata.shooting_date) |sd| {
         if (sd.len >= 10) {
             const shooting_year = sd[0..4];
             const shooting_month = sd[5..7];
             const shooting_day = sd[8..10];
 
-            // Only move if it differs from the upload date
-            if (!std.mem.eql(u8, shooting_year, job.year) or !std.mem.eql(u8, shooting_month, job.month) or !std.mem.eql(u8, shooting_day, job.day)) {
-                const new_orig_dir = std.fmt.allocPrint(job.allocator, "{s}/{s}/{s}/{s}", .{ queue.global_config.?.originals_dir, job.username, shooting_year, shooting_month }) catch |err| {
-                    std.debug.print("Failed to format new original dir: {}\n", .{err});
-                    return error.FormattingFailed;
-                };
-                defer job.allocator.free(new_orig_dir);
+            const folder_changed = !std.mem.eql(u8, shooting_year, job.year) or !std.mem.eql(u8, shooting_month, job.month);
+            if (folder_changed) {
+                const new_rel = try storage.buildOriginalRelPath(
+                    job.allocator,
+                    job.username,
+                    shooting_year,
+                    shooting_month,
+                    shooting_day,
+                    sd,
+                    job.filename,
+                    job.uuid,
+                    job.extension,
+                );
+                errdefer job.allocator.free(new_rel);
 
-                media.makeDirPathSync(job.allocator, new_orig_dir) catch |err| {
-                    std.debug.print("Failed to create folder '{s}': {}\n", .{ new_orig_dir, err });
-                    return error.CreateDirFailed;
-                };
-
-                const new_orig_path = std.fmt.allocPrint(job.allocator, "{s}/{s}.{s}", .{ new_orig_dir, job.uuid, job.extension }) catch |err| {
-                    std.debug.print("Failed to format new original path: {}\n", .{err});
-                    return error.FormattingFailed;
-                };
+                const new_orig_path = try std.fmt.allocPrint(job.allocator, "{s}/{s}", .{ cfg.originals_dir, new_rel });
                 defer job.allocator.free(new_orig_path);
 
-                const old_path_c = std.fmt.allocPrintSentinel(job.allocator, "{s}", .{orig_path}, 0) catch |err| {
-                    std.debug.print("Failed to format sentinel old path: {}\n", .{err});
-                    return error.FormattingFailed;
-                };
-                defer job.allocator.free(old_path_c);
+                try storage.moveFileSafe(job.allocator, io, orig_path, new_orig_path);
+                storage.pruneEmptyMonthDir(job.allocator, orig_path);
 
-                const new_path_c = std.fmt.allocPrintSentinel(job.allocator, "{s}", .{new_orig_path}, 0) catch |err| {
-                    std.debug.print("Failed to format sentinel new path: {}\n", .{err});
-                    return error.FormattingFailed;
-                };
-                defer job.allocator.free(new_path_c);
+                if (job.storage_path) |old_sp| job.allocator.free(old_sp);
+                job.storage_path = new_rel;
 
-                if (rename(old_path_c.ptr, new_path_c.ptr) != 0) {
-                    std.debug.print("Failed to rename original photo to shooting date path using C rename\n", .{});
-                    return error.RenameFailed;
-                }
+                job.allocator.free(orig_path);
+                orig_path = try job.allocator.dupe(u8, new_orig_path);
+                orig_path_ptr.* = orig_path;
+            }
 
-                std.debug.print("Moved original from upload date path '{s}' to shooting date path '{s}'\n", .{ orig_path, new_orig_path });
-
+            if (folder_changed or !std.mem.eql(u8, shooting_day, job.day)) {
                 job.allocator.free(job.year);
                 job.allocator.free(job.month);
                 job.allocator.free(job.day);
-
-                job.year = job.allocator.dupe(u8, shooting_year) catch |err| {
-                    std.debug.print("Failed to duplicate shooting year: {}\n", .{err});
-                    return error.OutOfMemory;
-                };
-                job.month = job.allocator.dupe(u8, shooting_month) catch |err| {
-                    std.debug.print("Failed to duplicate shooting month: {}\n", .{err});
-                    return error.OutOfMemory;
-                };
-                job.day = job.allocator.dupe(u8, shooting_day) catch |err| {
-                    std.debug.print("Failed to duplicate shooting day: {}\n", .{err});
-                    return error.OutOfMemory;
-                };
-
-                job.allocator.free(orig_path);
-                orig_path = job.allocator.dupe(u8, new_orig_path) catch |err| {
-                    std.debug.print("Failed to duplicate new original path: {}\n", .{err});
-                    return error.OutOfMemory;
-                };
-                orig_path_ptr.* = orig_path;
+                job.year = try job.allocator.dupe(u8, shooting_year);
+                job.month = try job.allocator.dupe(u8, shooting_month);
+                job.day = try job.allocator.dupe(u8, shooting_day);
             }
         }
     }
@@ -149,6 +123,8 @@ pub fn processImage(job: *queue.FileJob, orig_path_ptr: *[]u8, t_start: f64) !vo
         .upload_date = job.upload_date,
         .width = width,
         .height = height,
+        .storage_path = job.storage_path,
+        .sha256 = job.sha256,
     };
 
     db.pushDbInsertPhoto(record) catch |err| {
@@ -156,7 +132,6 @@ pub fn processImage(job: *queue.FileJob, orig_path_ptr: *[]u8, t_start: f64) !vo
         return error.DbInsertFailed;
     };
 
-    // Queue full EXIF record (already parsed in the single pass above)
     db.pushDbInsertPhotoExif(job.username, exif_both.record) catch |err| {
         std.debug.print("Failed to queue EXIF insert: {}\n", .{err});
     };
@@ -164,7 +139,6 @@ pub fn processImage(job: *queue.FileJob, orig_path_ptr: *[]u8, t_start: f64) !vo
     const t_db = util.getWallMillis();
     logger.logEvent(job.uuid, "database updated (bg)", t_start, t_db);
 
-    const cfg = queue.global_config.?;
     const preview_max: u32 = @intCast(@max(1, cfg.preview_max_size));
     const thumb_max: u32 = @intCast(@max(1, cfg.thumbnail_max_size));
     const quality: u8 = @intCast(std.math.clamp(job.quality, 1, 100));
@@ -195,42 +169,28 @@ pub fn processImage(job: *queue.FileJob, orig_path_ptr: *[]u8, t_start: f64) !vo
         current_img = oriented;
     }
 
-    // 3. Encode and write preview
+    // 3. Encode and write uniform JPEG preview into sharded cache
     {
-        const preview_dir = std.fmt.allocPrint(job.allocator, "{s}/{s}/{s}/{s}", .{ cfg.previews_dir, job.username, job.year, job.month }) catch |err| {
-            std.debug.print("Failed to format previews directory: {}\n", .{err});
-            return error.FormattingFailed;
-        };
-        defer job.allocator.free(preview_dir);
-
-        media.makeDirPathSync(job.allocator, preview_dir) catch |err| {
-            std.debug.print("Failed to recursively create previews path '{s}': {}\n", .{ preview_dir, err });
-            return error.CreateDirFailed;
-        };
-
-        const preview_path = std.fmt.allocPrint(job.allocator, "{s}/{s}.{s}", .{ preview_dir, job.uuid, job.extension }) catch |err| {
-            std.debug.print("Failed to format preview path: {}\n", .{err});
-            return error.FormattingFailed;
-        };
+        const preview_path = try storage.cachePreviewPath(job.allocator, cfg, job.uuid);
         defer job.allocator.free(preview_path);
 
-        const encoded = imaging.encodeByExtension(job.allocator, current_img, job.extension, quality) catch |err| {
+        const encoded = imaging.jpeg_enc.encode(job.allocator, current_img, quality) catch |err| {
             std.debug.print("Failed to encode preview '{s}': {}\n", .{ preview_path, err });
             return error.ImageEncodeFailed;
         };
         defer job.allocator.free(encoded);
 
-        imaging.writeFileAll(io, preview_path, encoded) catch |err| {
+        storage.writeFileAtomic(job.allocator, io, preview_path, encoded) catch |err| {
             std.debug.print("Failed to save preview '{s}': {}\n", .{ preview_path, err });
             return error.FileWriteFailed;
         };
 
         const t_prev = util.getWallMillis();
-        std.debug.print("[previews] Resized: {s}.{s} -> {s}\n", .{ job.uuid, job.extension, preview_path });
+        std.debug.print("[cache] Preview: {s} -> {s}\n", .{ job.uuid, preview_path });
         logger.logEvent(job.uuid, "preview created", t_start, t_prev);
     }
 
-    // 4. Cascade resize from RAM preview -> thumbnail, encode and write
+    // 4. Cascade resize from RAM preview -> thumbnail, encode uniform JPEG into sharded cache
     if (imaging.resizeToFit(job.allocator, current_img, thumb_max, .catmull_rom) catch |err| {
         std.debug.print("Failed to resize thumbnail '{s}.{s}': {}\n", .{ job.uuid, job.extension, err });
         return error.ImageResizeFailed;
@@ -240,36 +200,22 @@ pub fn processImage(job: *queue.FileJob, orig_path_ptr: *[]u8, t_start: f64) !vo
     }
 
     {
-        const thumb_dir = std.fmt.allocPrint(job.allocator, "{s}/{s}/{s}/{s}", .{ cfg.thumbnails_dir, job.username, job.year, job.month }) catch |err| {
-            std.debug.print("Failed to format thumbnails directory: {}\n", .{err});
-            return error.FormattingFailed;
-        };
-        defer job.allocator.free(thumb_dir);
-
-        media.makeDirPathSync(job.allocator, thumb_dir) catch |err| {
-            std.debug.print("Failed to recursively create thumbnails path '{s}': {}\n", .{ thumb_dir, err });
-            return error.CreateDirFailed;
-        };
-
-        const thumb_path = std.fmt.allocPrint(job.allocator, "{s}/{s}.{s}", .{ thumb_dir, job.uuid, job.extension }) catch |err| {
-            std.debug.print("Failed to format thumbnail path: {}\n", .{err});
-            return error.FormattingFailed;
-        };
+        const thumb_path = try storage.cacheThumbPath(job.allocator, cfg, job.uuid);
         defer job.allocator.free(thumb_path);
 
-        const encoded = imaging.encodeByExtension(job.allocator, current_img, job.extension, quality) catch |err| {
+        const encoded = imaging.jpeg_enc.encode(job.allocator, current_img, quality) catch |err| {
             std.debug.print("Failed to encode thumbnail '{s}': {}\n", .{ thumb_path, err });
             return error.ImageEncodeFailed;
         };
         defer job.allocator.free(encoded);
 
-        imaging.writeFileAll(io, thumb_path, encoded) catch |err| {
+        storage.writeFileAtomic(job.allocator, io, thumb_path, encoded) catch |err| {
             std.debug.print("Failed to save thumbnail '{s}': {}\n", .{ thumb_path, err });
             return error.FileWriteFailed;
         };
 
         const t_thumb = util.getWallMillis();
-        std.debug.print("[thumbnails] Resized: {s}.{s} -> {s}\n", .{ job.uuid, job.extension, thumb_path });
+        std.debug.print("[cache] Thumbnail: {s} -> {s}\n", .{ job.uuid, thumb_path });
         logger.logEvent(job.uuid, "thumbnails created", t_start, t_thumb);
     }
 }

@@ -197,7 +197,7 @@ pub fn generateGalleryHtml(
 
     if (photos.len > 0) {
         const first_photo = photos[0];
-        try templates.renderPreloadTag(writer, first_photo.uuid, first_photo.extension, first_photo.version);
+        try templates.renderPreloadTag(writer, first_photo.uuid, first_photo.version);
     }
 
     try writer.writeAll(templates.gallery_body_top);
@@ -241,11 +241,10 @@ pub fn generateAlbumsHtml(allocator: std.mem.Allocator, username: []const u8) ![
     if (albums.len > 0) {
         const first_album = albums[0];
         if (first_album.cover_photo_uuid) |cover_uuid| {
-            const ext = first_album.cover_photo_extension orelse "jpg";
             try writer.print(
-                \\    <link rel="preload" as="image" href="/thumbnails/{s}.{s}" fetchpriority="high">
+                \\    <link rel="preload" as="image" href="/thumbnails/{s}.jpg" fetchpriority="high">
                 \\
-            , .{ cover_uuid, ext });
+            , .{cover_uuid});
         }
     }
 
@@ -296,7 +295,7 @@ pub fn generateAlbumDetailHtml(allocator: std.mem.Allocator, username: []const u
 
     if (photos.len > 0) {
         const first_photo = photos[0];
-        try templates.renderPreloadTag(writer, first_photo.uuid, first_photo.extension, first_photo.version);
+        try templates.renderPreloadTag(writer, first_photo.uuid, first_photo.version);
     }
 
     try writer.writeAll(templates.album_detail_body_top);

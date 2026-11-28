@@ -29,6 +29,7 @@ pub const insertPhoto = photos.insertPhoto;
 pub const updatePhotoDimensions = photos.updatePhotoDimensions;
 pub const getPhotoLocation = photos.getPhotoLocation;
 pub const getPhotoLocationForUser = photos.getPhotoLocationForUser;
+pub const findPhotoBySha256 = photos.findPhotoBySha256;
 pub const getUserPhotos = photos.getUserPhotos;
 pub const getUserPhotoYears = photos.getUserPhotoYears;
 pub const getUserPhotosFiltered = photos.getUserPhotosFiltered;
@@ -38,6 +39,7 @@ pub const insertVideoMetadata = photos.insertVideoMetadata;
 pub const getVideoMetadata = photos.getVideoMetadata;
 pub const deletePhoto = photos.deletePhoto;
 pub const updatePhotoDate = photos.updatePhotoDate;
+pub const updatePhotoStorageMeta = photos.updatePhotoStorageMeta;
 pub const bumpPhotoVersion = photos.bumpPhotoVersion;
 pub const getPhotoDate = photos.getPhotoDate;
 

@@ -14,6 +14,8 @@ pub const PhotoRecord = struct {
     width: ?i32 = null,
     height: ?i32 = null,
     version: i64 = 0,
+    storage_path: ?[]const u8 = null,
+    sha256: ?[]const u8 = null,
 
     pub fn clone(self: PhotoRecord, allocator: std.mem.Allocator) !PhotoRecord {
         const uuid = try allocator.dupe(u8, self.uuid);
@@ -41,6 +43,12 @@ pub const PhotoRecord = struct {
         errdefer if (shooting_date) |sd| allocator.free(sd);
 
         const upload_date = try allocator.dupe(u8, self.upload_date);
+        errdefer allocator.free(upload_date);
+
+        const storage_path = if (self.storage_path) |sp| try allocator.dupe(u8, sp) else null;
+        errdefer if (storage_path) |sp| allocator.free(sp);
+
+        const sha256 = if (self.sha256) |h| try allocator.dupe(u8, h) else null;
 
         return .{
             .uuid = uuid,
@@ -55,6 +63,8 @@ pub const PhotoRecord = struct {
             .width = self.width,
             .height = self.height,
             .version = self.version,
+            .storage_path = storage_path,
+            .sha256 = sha256,
         };
     }
 
@@ -68,6 +78,8 @@ pub const PhotoRecord = struct {
         allocator.free(self.day);
         if (self.shooting_date) |sd| allocator.free(sd);
         allocator.free(self.upload_date);
+        if (self.storage_path) |sp| allocator.free(sp);
+        if (self.sha256) |h| allocator.free(h);
     }
 };
 
@@ -332,6 +344,17 @@ pub const LocationRecord = struct {
     year: []const u8,
     month: []const u8,
     extension: []const u8,
+    filename: []const u8,
+    storage_path: ?[]const u8 = null,
+
+    pub fn deinit(self: LocationRecord, allocator: std.mem.Allocator) void {
+        allocator.free(self.username);
+        allocator.free(self.year);
+        allocator.free(self.month);
+        allocator.free(self.extension);
+        allocator.free(self.filename);
+        if (self.storage_path) |sp| allocator.free(sp);
+    }
 };
 
 pub fn photoOrderDesc(_: void, a: PhotoRecord, b: PhotoRecord) bool {
@@ -432,13 +455,36 @@ pub fn getPhotoLocationForUser(username: []const u8, uuid: []const u8, allocator
     const m_dup = try allocator.dupe(u8, photo.month);
     errdefer allocator.free(m_dup);
     const e_dup = try allocator.dupe(u8, photo.extension);
+    errdefer allocator.free(e_dup);
+    const f_dup = try allocator.dupe(u8, photo.filename);
+    errdefer allocator.free(f_dup);
+    const sp_dup = if (photo.storage_path) |sp| try allocator.dupe(u8, sp) else null;
 
     return LocationRecord{
         .username = u_dup,
         .year = y_dup,
         .month = m_dup,
         .extension = e_dup,
+        .filename = f_dup,
+        .storage_path = sp_dup,
     };
+}
+
+pub fn findPhotoBySha256(username: []const u8, sha256: []const u8, allocator: std.mem.Allocator) !?PhotoRecord {
+    const store = core.getStore(username) catch return null;
+    store.engine.readLock();
+    defer store.engine.readUnlock();
+
+    var it = store.photos.valueIterator();
+    while (it.next()) |p| {
+        if (!std.mem.eql(u8, p.username, username)) continue;
+        if (p.sha256) |h| {
+            if (std.mem.eql(u8, h, sha256)) {
+                return try p.clone(allocator);
+            }
+        }
+    }
+    return null;
 }
 
 pub fn getUserPhotos(username: []const u8, allocator: std.mem.Allocator) ![]PhotoRecord {
@@ -558,7 +604,15 @@ pub fn deletePhoto(username: []const u8, uuid: []const u8) !void {
     try store.commitWalAndApplyLocked(core.COL_PHOTOS, .delete, uuid);
 }
 
-pub fn updatePhotoDate(username: []const u8, uuid: []const u8, year: []const u8, month: []const u8, day: []const u8, shooting_date: []const u8) !void {
+pub fn updatePhotoDate(
+    username: []const u8,
+    uuid: []const u8,
+    year: []const u8,
+    month: []const u8,
+    day: []const u8,
+    shooting_date: []const u8,
+    new_storage_path: ?[]const u8,
+) !void {
     const store = try core.getStore(username);
     store.engine.writeLock();
     defer store.engine.writeUnlock();
@@ -569,6 +623,32 @@ pub fn updatePhotoDate(username: []const u8, uuid: []const u8, year: []const u8,
     updated.month = month;
     updated.day = day;
     updated.shooting_date = shooting_date;
+    if (new_storage_path) |sp| {
+        updated.storage_path = sp;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(store.allocator);
+    defer arena.deinit();
+    var aw: std.Io.Writer.Allocating = .init(arena.allocator());
+    try std.json.Stringify.value(updated, .{ .emit_null_optional_fields = false }, &aw.writer);
+
+    try store.commitWalAndApplyLocked(core.COL_PHOTOS, .update, aw.written());
+}
+
+pub fn updatePhotoStorageMeta(
+    username: []const u8,
+    uuid: []const u8,
+    storage_path: ?[]const u8,
+    sha256: ?[]const u8,
+) !void {
+    const store = try core.getStore(username);
+    store.engine.writeLock();
+    defer store.engine.writeUnlock();
+
+    const existing = store.photos.get(uuid) orelse return;
+    var updated = existing;
+    if (storage_path) |sp| updated.storage_path = sp;
+    if (sha256) |h| updated.sha256 = h;
 
     var arena = std.heap.ArenaAllocator.init(store.allocator);
     defer arena.deinit();

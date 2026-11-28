@@ -1,6 +1,7 @@
 const std = @import("std");
 const db = @import("../db.zig");
 const exif = @import("../exif.zig");
+const storage = @import("../storage.zig");
 const video_meta = @import("../video_meta.zig");
 const config_mod = @import("../config.zig");
 const auth = @import("../auth.zig");
@@ -34,17 +35,7 @@ pub fn refreshMetadataTask(io: std.Io, allocator: std.mem.Allocator, auth_ctx: *
 fn refreshUserMetadata(io: std.Io, allocator: std.mem.Allocator, username: []const u8, config: config_mod.Config) !void {
     const photos = try db.getUserPhotos(username, allocator);
     defer {
-        for (photos) |p| {
-            allocator.free(p.uuid);
-            allocator.free(p.username);
-            allocator.free(p.filename);
-            allocator.free(p.extension);
-            allocator.free(p.year);
-            allocator.free(p.month);
-            allocator.free(p.day);
-            if (p.shooting_date) |sd| allocator.free(sd);
-            allocator.free(p.upload_date);
-        }
+        for (photos) |*p| p.deinit(allocator);
         allocator.free(photos);
     }
 
@@ -56,18 +47,19 @@ fn refreshUserMetadata(io: std.Io, allocator: std.mem.Allocator, username: []con
 }
 
 fn processPhotoMetadata(io: std.Io, allocator: std.mem.Allocator, username: []const u8, photo: db.PhotoRecord, config: config_mod.Config) !void {
-    const orig_path = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}/{s}/{s}.{s}", .{
-        config.originals_dir, username, photo.year, photo.month, photo.uuid, photo.extension
-    });
+    const orig_path = try storage.resolveOriginalPath(
+        allocator,
+        config,
+        username,
+        photo.year,
+        photo.month,
+        photo.uuid,
+        photo.extension,
+        photo.storage_path,
+    );
     defer allocator.free(orig_path);
 
-    const is_video = std.mem.eql(u8, photo.extension, "mp4") or
-                     std.mem.eql(u8, photo.extension, "mov") or
-                     std.mem.eql(u8, photo.extension, "m4v") or
-                     std.mem.eql(u8, photo.extension, "webm") or
-                     std.mem.eql(u8, photo.extension, "avi");
-
-    if (is_video) {
+    if (storage.isVideoExtension(photo.extension)) {
         const video_record = try video_meta.extractVideoMetadata(allocator, io, orig_path, photo.uuid);
         defer {
             @setEvalBranchQuota(10000);

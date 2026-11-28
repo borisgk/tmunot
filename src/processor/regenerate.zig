@@ -4,11 +4,10 @@ const config_mod = @import("../config.zig");
 const db = @import("../db.zig");
 const exif = @import("../exif.zig");
 const imaging = @import("../imaging.zig");
+const storage = @import("../storage.zig");
 const video_meta = @import("../video_meta.zig");
 const util = @import("../util.zig");
-const media = @import("media.zig");
 
-extern "c" fn rename(old: [*c]const u8, new: [*c]const u8) c_int;
 extern "c" fn unlink(pathname: [*c]const u8) c_int;
 
 pub const RegenOutcome = enum {
@@ -40,49 +39,8 @@ pub fn getStatus() RegenStatus {
     };
 }
 
-pub fn isVideoExtension(ext: []const u8) bool {
-    return std.mem.eql(u8, ext, "mp4") or
-        std.mem.eql(u8, ext, "mov") or
-        std.mem.eql(u8, ext, "m4v") or
-        std.mem.eql(u8, ext, "webm") or
-        std.mem.eql(u8, ext, "avi");
-}
-
-fn fileExists(io: std.Io, path: []const u8) bool {
-    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
-    return true;
-}
-
-fn renameAtomic(allocator: std.mem.Allocator, tmp_path: []const u8, final_path: []const u8) !void {
-    const tmp_c = try std.fmt.allocPrintSentinel(allocator, "{s}", .{tmp_path}, 0);
-    defer allocator.free(tmp_c);
-    const final_c = try std.fmt.allocPrintSentinel(allocator, "{s}", .{final_path}, 0);
-    defer allocator.free(final_c);
-
-    if (rename(tmp_c.ptr, final_c.ptr) != 0) {
-        _ = unlink(tmp_c.ptr);
-        return error.RenameFailed;
-    }
-}
-
-fn writeFileAtomic(allocator: std.mem.Allocator, io: std.Io, path: []const u8, bytes: []const u8) !void {
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
-    defer allocator.free(tmp_path);
-
-    imaging.writeFileAll(io, tmp_path, bytes) catch |err| {
-        const tmp_c = std.fmt.allocPrintSentinel(allocator, "{s}", .{tmp_path}, 0) catch null;
-        if (tmp_c) |c| {
-            _ = unlink(c.ptr);
-            allocator.free(c);
-        }
-        return err;
-    };
-
-    try renameAtomic(allocator, tmp_path, path);
-}
-
-/// Regenerates preview + thumbnail (for images) or hover preview + JPEG thumbnail (for videos)
-/// from the original file using the current `config` settings.
+/// Regenerates uniform JPEG preview + thumbnail (for images) or hover preview + JPEG thumbnail (for videos)
+/// into the flat sharded cache from the original file using current `config` settings.
 pub fn regenerateSingle(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -92,17 +50,16 @@ pub fn regenerateSingle(
     month: []const u8,
     uuid: []const u8,
     extension: []const u8,
+    storage_path: ?[]const u8,
     only_missing: bool,
 ) !RegenOutcome {
-    const orig_path = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}/{s}/{s}.{s}", .{
-        config.originals_dir, username, year, month, uuid, extension,
-    });
+    const orig_path = try storage.resolveOriginalPath(allocator, config, username, year, month, uuid, extension, storage_path);
     defer allocator.free(orig_path);
 
-    if (isVideoExtension(extension)) {
-        return regenerateVideo(allocator, io, config, orig_path, username, year, month, uuid, only_missing);
+    if (storage.isVideoExtension(extension)) {
+        return regenerateVideo(allocator, io, config, orig_path, uuid, only_missing);
     } else {
-        return regenerateImage(allocator, io, config, orig_path, username, year, month, uuid, extension, only_missing);
+        return regenerateImage(allocator, io, config, orig_path, uuid, only_missing);
     }
 }
 
@@ -111,24 +68,16 @@ fn regenerateImage(
     io: std.Io,
     config: config_mod.Config,
     orig_path: []const u8,
-    username: []const u8,
-    year: []const u8,
-    month: []const u8,
     uuid: []const u8,
-    extension: []const u8,
     only_missing: bool,
 ) !RegenOutcome {
-    const preview_dir = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}/{s}", .{ config.previews_dir, username, year, month });
-    defer allocator.free(preview_dir);
-    const preview_path = try std.fmt.allocPrint(allocator, "{s}/{s}.{s}", .{ preview_dir, uuid, extension });
+    const preview_path = try storage.cachePreviewPath(allocator, config, uuid);
     defer allocator.free(preview_path);
 
-    const thumb_dir = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}/{s}", .{ config.thumbnails_dir, username, year, month });
-    defer allocator.free(thumb_dir);
-    const thumb_path = try std.fmt.allocPrint(allocator, "{s}/{s}.{s}", .{ thumb_dir, uuid, extension });
+    const thumb_path = try storage.cacheThumbPath(allocator, config, uuid);
     defer allocator.free(thumb_path);
 
-    if (only_missing and fileExists(io, preview_path) and fileExists(io, thumb_path)) {
+    if (only_missing and storage.fileExists(io, preview_path) and storage.fileExists(io, thumb_path)) {
         return .skipped;
     }
 
@@ -164,11 +113,10 @@ fn regenerateImage(
         current_img = oriented;
     }
 
-    try media.makeDirPathSync(allocator, preview_dir);
     {
-        const encoded = try imaging.encodeByExtension(allocator, current_img, extension, quality);
+        const encoded = try imaging.jpeg_enc.encode(allocator, current_img, quality);
         defer allocator.free(encoded);
-        try writeFileAtomic(allocator, io, preview_path, encoded);
+        try storage.writeFileAtomic(allocator, io, preview_path, encoded);
     }
 
     if (try imaging.resizeToFit(allocator, current_img, thumb_max, .catmull_rom)) |thumb| {
@@ -176,11 +124,10 @@ fn regenerateImage(
         current_img = thumb;
     }
 
-    try media.makeDirPathSync(allocator, thumb_dir);
     {
-        const encoded = try imaging.encodeByExtension(allocator, current_img, extension, quality);
+        const encoded = try imaging.jpeg_enc.encode(allocator, current_img, quality);
         defer allocator.free(encoded);
-        try writeFileAtomic(allocator, io, thumb_path, encoded);
+        try storage.writeFileAtomic(allocator, io, thumb_path, encoded);
     }
 
     return .regenerated;
@@ -191,9 +138,6 @@ fn regenerateVideo(
     io: std.Io,
     config: config_mod.Config,
     orig_path: []const u8,
-    username: []const u8,
-    year: []const u8,
-    month: []const u8,
     uuid: []const u8,
     only_missing: bool,
 ) !RegenOutcome {
@@ -201,32 +145,27 @@ fn regenerateVideo(
         return .skipped;
     }
 
-    const hover_dir = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}/{s}", .{ config.hover_previews_dir, username, year, month });
-    defer allocator.free(hover_dir);
-    const hover_path = try std.fmt.allocPrint(allocator, "{s}/{s}.mp4", .{ hover_dir, uuid });
+    const hover_path = try storage.cacheHoverPath(allocator, config, uuid);
     defer allocator.free(hover_path);
 
-    const thumb_dir = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}/{s}", .{ config.thumbnails_dir, username, year, month });
-    defer allocator.free(thumb_dir);
-    const thumb_path = try std.fmt.allocPrint(allocator, "{s}/{s}.jpg", .{ thumb_dir, uuid });
+    const thumb_path = try storage.cacheThumbPath(allocator, config, uuid);
     defer allocator.free(thumb_path);
 
-    if (only_missing and fileExists(io, hover_path) and fileExists(io, thumb_path)) {
+    if (only_missing and storage.fileExists(io, hover_path) and storage.fileExists(io, thumb_path)) {
         return .skipped;
     }
 
-    if (!fileExists(io, orig_path)) return error.FileNotFound;
+    if (!storage.fileExists(io, orig_path)) return error.FileNotFound;
 
     var probed = try video_meta.probeVideo(allocator, io, orig_path, uuid);
     defer probed.deinit(allocator);
     const rot = probed.rotation;
 
-    try media.makeDirPathSync(allocator, hover_dir);
-    try media.makeDirPathSync(allocator, thumb_dir);
+    try storage.ensureParentDir(io, hover_path);
 
-    const tmp_hover = try std.fmt.allocPrint(allocator, "{s}/{s}.tmp.mp4", .{ hover_dir, uuid });
+    const tmp_hover = try std.fmt.allocPrint(allocator, "{s}.tmp.mp4", .{hover_path});
     defer allocator.free(tmp_hover);
-    const tmp_thumb = try std.fmt.allocPrint(allocator, "{s}/{s}.tmp.jpg", .{ thumb_dir, uuid });
+    const tmp_thumb = try std.fmt.allocPrint(allocator, "{s}.tmp.jpg", .{thumb_path});
     defer allocator.free(tmp_thumb);
 
     const is_portrait = rot == 90 or rot == -90 or rot == 270 or rot == -270;
@@ -272,8 +211,8 @@ fn regenerateVideo(
         return error.FfmpegFailed;
     }
 
-    try renameAtomic(allocator, tmp_hover, hover_path);
-    try renameAtomic(allocator, tmp_thumb, thumb_path);
+    try storage.renameAtomic(allocator, tmp_hover, hover_path);
+    try storage.renameAtomic(allocator, tmp_thumb, thumb_path);
     return .regenerated;
 }
 
@@ -296,6 +235,7 @@ const RegenItem = struct {
     month: []u8,
     uuid: []u8,
     extension: []u8,
+    storage_path: ?[]u8,
 
     fn deinit(self: *RegenItem, allocator: std.mem.Allocator) void {
         allocator.free(self.username);
@@ -303,6 +243,7 @@ const RegenItem = struct {
         allocator.free(self.month);
         allocator.free(self.uuid);
         allocator.free(self.extension);
+        if (self.storage_path) |sp| allocator.free(sp);
     }
 };
 
@@ -330,6 +271,7 @@ fn workerRun(ctx: WorkerContext) void {
             item.month,
             item.uuid,
             item.extension,
+            item.storage_path,
             ctx.only_missing,
         );
 
@@ -353,8 +295,6 @@ fn workerRun(ctx: WorkerContext) void {
     }
 }
 
-/// Starts a background 2-worker regeneration job across all users.
-/// Returns `false` if a regeneration job is already running.
 pub fn startRegenerateAll(io: std.Io, auth_ctx: *auth.AuthContext, config: config_mod.Config, only_missing: bool) !bool {
     if (g_running.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) {
         return false;
@@ -404,27 +344,19 @@ fn regenerateAllCoordinator(io: std.Io, auth_ctx: *auth.AuthContext, config: con
             continue;
         };
         defer {
-            for (photos) |p| {
-                allocator.free(p.uuid);
-                allocator.free(p.username);
-                allocator.free(p.filename);
-                allocator.free(p.extension);
-                allocator.free(p.year);
-                allocator.free(p.month);
-                allocator.free(p.day);
-                if (p.shooting_date) |sd| allocator.free(sd);
-                allocator.free(p.upload_date);
-            }
+            for (photos) |*p| p.deinit(allocator);
             allocator.free(photos);
         }
 
         for (photos) |p| {
+            const sp_dup: ?[]u8 = if (p.storage_path) |sp| (allocator.dupe(u8, sp) catch continue) else null;
             const item = RegenItem{
                 .username = allocator.dupe(u8, user.username) catch continue,
                 .year = allocator.dupe(u8, p.year) catch continue,
                 .month = allocator.dupe(u8, p.month) catch continue,
                 .uuid = allocator.dupe(u8, p.uuid) catch continue,
                 .extension = allocator.dupe(u8, p.extension) catch continue,
+                .storage_path = sp_dup,
             };
             items.append(allocator, item) catch continue;
         }
@@ -461,22 +393,19 @@ fn regenerateAllCoordinator(io: std.Io, auth_ctx: *auth.AuthContext, config: con
     });
 }
 
-test "regenerateSingle rebuilds preview and thumbnail atomically and respects only_missing" {
+test "regenerateSingle rebuilds preview and thumbnail atomically into sharded cache and respects only_missing" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
     const base = "/tmp/tmunot-regen-test";
     const orig_dir = base ++ "/orig/alice/2026/08";
-    const prev_dir = base ++ "/prev";
-    const thumb_dir = base ++ "/thumb";
-    const hover_dir = base ++ "/hover";
+    const cache_dir = base ++ "/cache";
 
     std.Io.Dir.cwd().deleteTree(io, base) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
 
     try std.Io.Dir.cwd().createDirPath(io, orig_dir);
 
-    // Create synthetic 320x240 JPEG original
     var src = try imaging.RgbImage.init(allocator, 320, 240);
     defer src.deinit(allocator);
     @memset(src.pixels, 140);
@@ -492,9 +421,11 @@ test "regenerateSingle rebuilds preview and thumbnail atomically and respects on
         .data_dir = base,
         .db_dir = base ++ "/db",
         .avatars_dir = base ++ "/avatars",
-        .previews_dir = prev_dir,
-        .thumbnails_dir = thumb_dir,
-        .hover_previews_dir = hover_dir,
+        .previews_dir = base ++ "/prev",
+        .thumbnails_dir = base ++ "/thumb",
+        .hover_previews_dir = base ++ "/hover",
+        .cache_dir = cache_dir,
+        .tmp_dir = base ++ "/tmp",
         .jwt_secret_path = base ++ "/jwt",
         .listen_addr = "127.0.0.1:0",
         .secure_cookies = false,
@@ -504,23 +435,21 @@ test "regenerateSingle rebuilds preview and thumbnail atomically and respects on
         .thumbnail_max_size = 80,
     };
 
-    const out1 = try regenerateSingle(allocator, io, cfg, "alice", "2026", "08", "11111111-1111-1111-1111-111111111111", "jpg", false);
+    const out1 = try regenerateSingle(allocator, io, cfg, "alice", "2026", "08", "11111111-1111-1111-1111-111111111111", "jpg", null, false);
     try std.testing.expectEqual(RegenOutcome.regenerated, out1);
 
-    // Verify generated preview and thumbnail dimensions
-    const prev_bytes = try std.Io.Dir.cwd().readFileAlloc(io, prev_dir ++ "/alice/2026/08/11111111-1111-1111-1111-111111111111.jpg", allocator, .limited(1024 * 1024));
+    const prev_bytes = try std.Io.Dir.cwd().readFileAlloc(io, cache_dir ++ "/11/11/11111111-1111-1111-1111-111111111111_preview.jpg", allocator, .limited(1024 * 1024));
     defer allocator.free(prev_bytes);
     const pdims = imaging.probeDimensions(prev_bytes).?;
     try std.testing.expectEqual(@as(u32, 160), pdims.width);
     try std.testing.expectEqual(@as(u32, 120), pdims.height);
 
-    const thumb_bytes = try std.Io.Dir.cwd().readFileAlloc(io, thumb_dir ++ "/alice/2026/08/11111111-1111-1111-1111-111111111111.jpg", allocator, .limited(1024 * 1024));
+    const thumb_bytes = try std.Io.Dir.cwd().readFileAlloc(io, cache_dir ++ "/11/11/11111111-1111-1111-1111-111111111111_thumb.jpg", allocator, .limited(1024 * 1024));
     defer allocator.free(thumb_bytes);
     const tdims = imaging.probeDimensions(thumb_bytes).?;
     try std.testing.expectEqual(@as(u32, 80), tdims.width);
     try std.testing.expectEqual(@as(u32, 60), tdims.height);
 
-    // only_missing = true should skip when both exist
-    const out2 = try regenerateSingle(allocator, io, cfg, "alice", "2026", "08", "11111111-1111-1111-1111-111111111111", "jpg", true);
+    const out2 = try regenerateSingle(allocator, io, cfg, "alice", "2026", "08", "11111111-1111-1111-1111-111111111111", "jpg", null, true);
     try std.testing.expectEqual(RegenOutcome.skipped, out2);
 }

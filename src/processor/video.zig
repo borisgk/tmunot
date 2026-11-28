@@ -1,14 +1,13 @@
 const std = @import("std");
 
 const db = @import("../db.zig");
+const storage = @import("../storage.zig");
 const video_meta = @import("../video_meta.zig");
 const queue = @import("queue.zig");
-const media = @import("media.zig");
-
-extern "c" fn rename(old: [*c]const u8, new: [*c]const u8) c_int;
 
 pub fn processVideo(job: *queue.FileJob, orig_path_ptr: *[]u8) !void {
     const io = queue.global_io orelse return error.NoGlobalIo;
+    const cfg = queue.global_config.?.*;
     var orig_path = orig_path_ptr.*;
 
     // 1. Single-pass metadata probe (1 ffprobe call if available, else pure-Zig MP4/MOV header probe)
@@ -20,79 +19,47 @@ pub fn processVideo(job: *queue.FileJob, orig_path_ptr: *[]u8) !void {
     const rot = probed.rotation;
     const shooting_date_opt = probed.shooting_date;
 
-    // 2. If a shooting date exists, organize folder paths and DB entries chronologically
+    // 2. Resolve final chronological date and move video once from staging -> human-readable originals_dir path
+    var final_ts: ?[]const u8 = job.upload_date;
     if (shooting_date_opt) |sd| {
         if (sd.len >= 10) {
-            const shooting_year = sd[0..4];
-            const shooting_month = sd[5..7];
-            const shooting_day = sd[8..10];
-
-            if (!std.mem.eql(u8, shooting_year, job.year) or !std.mem.eql(u8, shooting_month, job.month) or !std.mem.eql(u8, shooting_day, job.day)) {
-                const new_orig_dir = std.fmt.allocPrint(job.allocator, "{s}/{s}/{s}/{s}", .{ queue.global_config.?.originals_dir, job.username, shooting_year, shooting_month }) catch |err| {
-                    std.debug.print("Failed to format new original dir: {}\n", .{err});
-                    return error.FormattingFailed;
-                };
-                defer job.allocator.free(new_orig_dir);
-
-                media.makeDirPathSync(job.allocator, new_orig_dir) catch |err| {
-                    std.debug.print("Failed to create folder '{s}': {}\n", .{ new_orig_dir, err });
-                    return error.CreateDirFailed;
-                };
-
-                const new_orig_path = std.fmt.allocPrint(job.allocator, "{s}/{s}.{s}", .{ new_orig_dir, job.uuid, job.extension }) catch |err| {
-                    std.debug.print("Failed to format new original path: {}\n", .{err});
-                    return error.FormattingFailed;
-                };
-                defer job.allocator.free(new_orig_path);
-
-                const old_path_c = std.fmt.allocPrintSentinel(job.allocator, "{s}", .{orig_path}, 0) catch |err| {
-                    std.debug.print("Failed to format sentinel old path: {}\n", .{err});
-                    return error.FormattingFailed;
-                };
-                defer job.allocator.free(old_path_c);
-
-                const new_path_c = std.fmt.allocPrintSentinel(job.allocator, "{s}", .{new_orig_path}, 0) catch |err| {
-                    std.debug.print("Failed to format sentinel new path: {}\n", .{err});
-                    return error.FormattingFailed;
-                };
-                defer job.allocator.free(new_path_c);
-
-                if (rename(old_path_c.ptr, new_path_c.ptr) != 0) {
-                    std.debug.print("Failed to rename original video to shooting date path using C rename\n", .{});
-                    return error.RenameFailed;
-                }
-
-                std.debug.print("Moved original video from upload date path '{s}' to shooting date path '{s}'\n", .{ orig_path, new_orig_path });
-
-                job.allocator.free(job.year);
-                job.allocator.free(job.month);
-                job.allocator.free(job.day);
-
-                job.year = job.allocator.dupe(u8, shooting_year) catch |err| {
-                    std.debug.print("Failed to duplicate shooting year: {}\n", .{err});
-                    return error.OutOfMemory;
-                };
-                job.month = job.allocator.dupe(u8, shooting_month) catch |err| {
-                    std.debug.print("Failed to duplicate shooting month: {}\n", .{err});
-                    return error.OutOfMemory;
-                };
-                job.day = job.allocator.dupe(u8, shooting_day) catch |err| {
-                    std.debug.print("Failed to duplicate shooting day: {}\n", .{err});
-                    return error.OutOfMemory;
-                };
-
-                job.allocator.free(orig_path);
-                orig_path = job.allocator.dupe(u8, new_orig_path) catch |err| {
-                    std.debug.print("Failed to duplicate new original path: {}\n", .{err});
-                    return error.OutOfMemory;
-                };
-                orig_path_ptr.* = orig_path;
-            }
+            job.allocator.free(job.year);
+            job.allocator.free(job.month);
+            job.allocator.free(job.day);
+            job.year = try job.allocator.dupe(u8, sd[0..4]);
+            job.month = try job.allocator.dupe(u8, sd[5..7]);
+            job.day = try job.allocator.dupe(u8, sd[8..10]);
+            final_ts = sd;
         }
     }
 
-    // 3. Optional single-pass ffmpeg: generate 3s silent hover preview + static JPEG thumbnail in one decode pass.
-    //    When ffmpeg is not installed, skip gracefully — the UI streams the original via HTTP Range fallback.
+    const rel_path = try storage.buildOriginalRelPath(
+        job.allocator,
+        job.username,
+        job.year,
+        job.month,
+        job.day,
+        final_ts,
+        job.filename,
+        job.uuid,
+        job.extension,
+    );
+    errdefer job.allocator.free(rel_path);
+
+    const final_orig_path = try std.fmt.allocPrint(job.allocator, "{s}/{s}", .{ cfg.originals_dir, rel_path });
+    defer job.allocator.free(final_orig_path);
+
+    try storage.moveFileSafe(job.allocator, io, orig_path, final_orig_path);
+    std.debug.print("Placed original video at '{s}'\n", .{final_orig_path});
+
+    if (job.storage_path) |old_sp| job.allocator.free(old_sp);
+    job.storage_path = rel_path;
+
+    job.allocator.free(orig_path);
+    orig_path = try job.allocator.dupe(u8, final_orig_path);
+    orig_path_ptr.* = orig_path;
+
+    // 3. Optional single-pass ffmpeg: generate 3s silent hover preview + static JPEG thumbnail into sharded cache.
     if (video_meta.isFfmpegAvailable()) {
         generateVideoDerivatives(job, io, orig_path, rot);
     } else {
@@ -112,6 +79,8 @@ pub fn processVideo(job: *queue.FileJob, orig_path_ptr: *[]u8) !void {
         .upload_date = job.upload_date,
         .width = width,
         .height = height,
+        .storage_path = job.storage_path,
+        .sha256 = job.sha256,
     };
 
     db.pushDbInsertPhoto(record) catch |err| {
@@ -125,27 +94,17 @@ pub fn processVideo(job: *queue.FileJob, orig_path_ptr: *[]u8) !void {
 }
 
 fn generateVideoDerivatives(job: *queue.FileJob, io: std.Io, orig_path: []const u8, rot: i32) void {
-    const cfg = queue.global_config.?;
+    const cfg = queue.global_config.?.*;
 
-    const hover_dir = std.fmt.allocPrint(job.allocator, "{s}/{s}/{s}/{s}", .{ cfg.hover_previews_dir, job.username, job.year, job.month }) catch return;
-    defer job.allocator.free(hover_dir);
-    media.makeDirPathSync(job.allocator, hover_dir) catch |err| {
-        std.debug.print("Failed to create hover folder '{s}': {}\n", .{ hover_dir, err });
-        return;
-    };
-
-    const thumb_dir = std.fmt.allocPrint(job.allocator, "{s}/{s}/{s}/{s}", .{ cfg.thumbnails_dir, job.username, job.year, job.month }) catch return;
-    defer job.allocator.free(thumb_dir);
-    media.makeDirPathSync(job.allocator, thumb_dir) catch |err| {
-        std.debug.print("Failed to create thumbnails folder '{s}': {}\n", .{ thumb_dir, err });
-        return;
-    };
-
-    const hover_path = std.fmt.allocPrint(job.allocator, "{s}/{s}.mp4", .{ hover_dir, job.uuid }) catch return;
+    const hover_path = storage.cacheHoverPath(job.allocator, cfg, job.uuid) catch return;
     defer job.allocator.free(hover_path);
-
-    const thumb_path = std.fmt.allocPrint(job.allocator, "{s}/{s}.jpg", .{ thumb_dir, job.uuid }) catch return;
+    const thumb_path = storage.cacheThumbPath(job.allocator, cfg, job.uuid) catch return;
     defer job.allocator.free(thumb_path);
+
+    storage.ensureParentDir(io, hover_path) catch |err| {
+        std.debug.print("Failed to create cache dir for video {s}: {}\n", .{ job.uuid, err });
+        return;
+    };
 
     const is_portrait = rot == 90 or rot == -90 or rot == 270 or rot == -270;
     const hover_vf: []const u8 = if (is_portrait) "scale=-2:'min(640,ih)'" else "scale='min(640,iw)':-2";
@@ -165,21 +124,19 @@ fn generateVideoDerivatives(job: *queue.FileJob, io: std.Io, orig_path: []const 
     // Primary single-pass: AV1 hover preview + scaled JPEG poster thumbnail in one decode pass
     const primary_ok = runFfmpegDualPass(job.allocator, io, &[_][]const u8{
         "ffmpeg", "-y", "-i", orig_path,
-        // Output 1: 3s silent looping AV1 hover preview
         "-t", "3", "-an",
         "-c:v", "libsvtav1", "-pix_fmt", "yuv420p10le", "-preset", "12", "-crf", "35",
         "-vf", hover_vf, "-movflags", "+faststart", hover_path,
-        // Output 2: static JPEG poster thumbnail
         "-vframes", "1", "-an",
         "-vf", thumb_vf, "-q:v", qscale_str, thumb_path,
     }, job.uuid, "AV1");
 
     if (primary_ok) {
-        std.debug.print("Generated hover preview + thumbnail: {s}, {s}\n", .{ hover_path, thumb_path });
+        std.debug.print("[cache] Video hover + poster: {s}, {s}\n", .{ hover_path, thumb_path });
         return;
     }
 
-    // Fallback single-pass: H.264 hover preview + thumbnail (for ffmpeg builds without libsvtav1)
+    // Fallback single-pass: H.264 hover preview + thumbnail
     const h264_ok = runFfmpegDualPass(job.allocator, io, &[_][]const u8{
         "ffmpeg", "-y", "-i", orig_path,
         "-t", "3", "-an",
@@ -190,7 +147,7 @@ fn generateVideoDerivatives(job: *queue.FileJob, io: std.Io, orig_path: []const 
     }, job.uuid, "H.264");
 
     if (h264_ok) {
-        std.debug.print("Generated H.264 hover preview + thumbnail: {s}, {s}\n", .{ hover_path, thumb_path });
+        std.debug.print("[cache] Video hover + poster (H.264): {s}, {s}\n", .{ hover_path, thumb_path });
     }
 }
 

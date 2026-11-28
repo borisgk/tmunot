@@ -8,14 +8,17 @@ const sse = @import("sse.zig");
 const media = @import("media.zig");
 pub const FileJob = struct {
     allocator: std.mem.Allocator,
-    uuid: []const u8,           // Photo UUID
+    uuid: []const u8,           // Photo UUID (UUIDv7)
     username: []const u8,       // Username of the owner
     filename: []const u8,       // Original filename
     year: []const u8,           // Chronological year
     month: []const u8,          // Chronological month
     day: []const u8,            // Chronological day
     upload_date: []const u8,    // Date when uploaded
-    extension: []const u8,      // Lowercase file extension
+    extension: []const u8,      // Normalized lowercase extension
+    storage_path: ?[]const u8 = null, // Final relative path under originals_dir (images set in upload.zig)
+    staging_path: ?[]const u8 = null, // Temp staging path under tmp_dir (videos staged until probed)
+    sha256: ?[]const u8 = null, // Hex SHA-256 content hash
     quality: i32,
     t_start: f64,
     next: ?*FileJob = null,

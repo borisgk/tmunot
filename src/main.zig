@@ -6,12 +6,16 @@ const server = @import("server.zig");
 const auth = @import("auth.zig");
 const db = @import("db.zig");
 const video_meta = @import("video_meta.zig");
+const storage = @import("storage.zig");
+const migrate_storage = @import("processor/migrate_storage.zig");
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
 
     var config_path_arg: ?[]const u8 = null;
     var overrides: config_mod.CliOverrides = .{};
+    var run_migrate_storage = false;
+    var migrate_dry_run = false;
 
     var args_it = init.minimal.args.iterate();
     _ = args_it.next();
@@ -23,7 +27,7 @@ pub fn main(init: std.process.Init) !void {
             try stdout_writer.interface.flush();
             return;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            var stdout_buf: [1024]u8 = undefined;
+            var stdout_buf: [1536]u8 = undefined;
             var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buf);
             try stdout_writer.interface.writeAll(
                 \\Usage: tmunot [options]
@@ -31,10 +35,12 @@ pub fn main(init: std.process.Init) !void {
                 \\Options:
                 \\  -c, --config <path>         Path to config.json (default: ./config.json, then /etc/tmunot/config.json)
                 \\      --originals-dir <path>  Directory for original photos/videos (required if not set in config)
-                \\      --data-dir <path>       Directory for databases, secrets, avatars, and previews (default: /var/lib/tmunot)
+                \\      --data-dir <path>       Directory for databases, secrets, avatars, and cache (default: /var/lib/tmunot)
                 \\      --listen <host:port>    Listen address (default: 0.0.0.0:3001)
                 \\      --port <port>           Listen on 127.0.0.1:<port> (convenience for local testing)
                 \\      --insecure-cookies      Omit Secure flag on auth cookies (for plain HTTP localhost testing)
+                \\      --migrate-storage       Migrate legacy UUID originals & date-mirrored derivatives to new layout and exit
+                \\      --dry-run               Preview --migrate-storage changes without modifying files or DB
                 \\  -v, --version               Print version and exit
                 \\  -h, --help                  Show this help and exit
                 \\
@@ -72,6 +78,10 @@ pub fn main(init: std.process.Init) !void {
             };
         } else if (std.mem.eql(u8, arg, "--insecure-cookies")) {
             overrides.insecure_cookies = true;
+        } else if (std.mem.eql(u8, arg, "--migrate-storage")) {
+            run_migrate_storage = true;
+        } else if (std.mem.eql(u8, arg, "--dry-run")) {
+            migrate_dry_run = true;
         } else {
             std.debug.print("Error: unknown argument '{s}'. Run with --help for usage.\n", .{arg});
             std.process.exit(1);
@@ -162,9 +172,8 @@ pub fn main(init: std.process.Init) !void {
         config.data_dir,
         config.db_dir,
         config.avatars_dir,
-        config.previews_dir,
-        config.thumbnails_dir,
-        config.hover_previews_dir,
+        config.cache_dir,
+        config.tmp_dir,
     };
     for (managed_dirs) |dir_path| {
         cwd.createDirPath(io, dir_path) catch |err| {
@@ -174,7 +183,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     std.debug.print("Originals dir: {s}\n", .{config.originals_dir});
-    std.debug.print("Data dir: {s} (db: {s})\n", .{ config.data_dir, config.db_dir });
+    std.debug.print("Data dir: {s} (db: {s}, cache: {s})\n", .{ config.data_dir, config.db_dir, config.cache_dir });
     std.debug.print("Quality: {d}, Preview: {d}px, Thumbnail: {d}px\n", .{
         config.quality,
         config.preview_max_size,
@@ -188,14 +197,18 @@ pub fn main(init: std.process.Init) !void {
     try db.init(allocator, io, config.db_dir);
     defer db.deinit();
 
-    // Start the DB write queue drain fiber on the main async io context.
-    // Worker OS threads push write jobs here; the fiber drains them so all SQLite
-    // writes happen from within the correct io context and db_mutex works properly.
-    try db.write_queue.startDrainFiber(io);
-
     // 5. Initialize AuthContext
     var auth_ctx = try auth.AuthContext.init(allocator, io, config.db_dir, config.jwt_secret_path);
     defer auth_ctx.deinit();
+
+    if (run_migrate_storage) {
+        const st = migrate_storage.runMigrateAllSync(io, auth_ctx, config, migrate_dry_run);
+        if (st.failed > 0) std.process.exit(1);
+        return;
+    }
+
+    // Start the DB write queue drain fiber on the main async io context.
+    try db.write_queue.startDrainFiber(io);
 
     // Install SIGINT/SIGTERM handlers and start periodic snapshot flush + shutdown watcher
     installSignalHandlers();
@@ -264,4 +277,6 @@ test {
     _ = @import("imaging/imaging_test.zig");
     _ = @import("processor/regenerate.zig");
     _ = @import("server/gallery/render.zig");
+    _ = storage;
+    _ = migrate_storage;
 }

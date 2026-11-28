@@ -3,6 +3,7 @@ const auth = @import("../auth.zig");
 const config_mod = @import("../config.zig");
 const refresh_mod = @import("../processor/refresh.zig");
 const regenerate_mod = @import("../processor/regenerate.zig");
+const migrate_storage = @import("../processor/migrate_storage.zig");
 
 pub fn handleAdminApi(req: *std.http.Server.Request, io: std.Io, req_alloc: std.mem.Allocator, auth_ctx: *auth.AuthContext, config: config_mod.Config, username: []const u8) !void {
     const target = req.head.target;
@@ -47,6 +48,40 @@ pub fn handleAdminApi(req: *std.http.Server.Request, io: std.Io, req_alloc: std.
             req_alloc,
             "{{\"running\":{},\"total\":{d},\"completed\":{d},\"skipped\":{d},\"failed\":{d}}}",
             .{ st.running, st.total, st.completed, st.skipped, st.failed },
+        );
+        try req.respond(body, .{
+            .extra_headers = &.{
+                .{ .name = "content-type", .value = "application/json" },
+                .{ .name = "cache-control", .value = "no-cache" },
+            },
+        });
+        return;
+    }
+
+    // POST /api/admin/migrate-storage
+    if (req.head.method == .POST and std.mem.eql(u8, target, "/api/admin/migrate-storage")) {
+        const started = try migrate_storage.startMigrateAll(io, auth_ctx, config);
+        if (!started) {
+            try req.respond("{\"status\":\"already_running\"}", .{
+                .status = .conflict,
+                .extra_headers = &.{ .{ .name = "content-type", .value = "application/json" } },
+            });
+            return;
+        }
+        try req.respond("{\"status\":\"started\"}", .{
+            .status = .accepted,
+            .extra_headers = &.{ .{ .name = "content-type", .value = "application/json" } },
+        });
+        return;
+    }
+
+    // GET /api/admin/migrate-storage/status
+    if (req.head.method == .GET and std.mem.eql(u8, target, "/api/admin/migrate-storage/status")) {
+        const st = migrate_storage.getStatus();
+        const body = try std.fmt.allocPrint(
+            req_alloc,
+            "{{\"running\":{},\"total\":{d},\"completed\":{d},\"migrated\":{d},\"skipped\":{d},\"failed\":{d}}}",
+            .{ st.running, st.total, st.completed, st.migrated, st.skipped, st.failed },
         );
         try req.respond(body, .{
             .extra_headers = &.{

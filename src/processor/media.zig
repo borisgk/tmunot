@@ -1,6 +1,6 @@
 const std = @import("std");
 const util = @import("../util.zig");
-
+const storage = @import("../storage.zig");
 
 const queue = @import("queue.zig");
 const sse = @import("sse.zig");
@@ -9,7 +9,6 @@ const processor_video = @import("video.zig");
 const processor_image = @import("image.zig");
 
 pub fn makeDirPathSync(allocator: std.mem.Allocator, target_dir: []const u8) !void {
-
     if (target_dir.len == 0) return;
 
     var it = std.mem.splitScalar(u8, target_dir, '/');
@@ -49,29 +48,25 @@ pub fn processJob(job: *queue.FileJob) void {
         job.allocator.free(job.day);
         job.allocator.free(job.upload_date);
         job.allocator.free(job.extension);
+        if (job.storage_path) |sp| job.allocator.free(sp);
+        if (job.staging_path) |stp| job.allocator.free(stp);
+        if (job.sha256) |h| job.allocator.free(h);
         job.allocator.destroy(job);
     }
 
-    // 1. Mark status as processing in registry
     queue.updateJobStatus(job.uuid, .processing);
 
-
-    // Formulate chronological original path
-    var orig_path = std.fmt.allocPrint(job.allocator, "{s}/{s}/{s}/{s}/{s}.{s}", .{
-        queue.global_config.?.originals_dir, job.username, job.year, job.month, job.uuid, job.extension
-    }) catch |err| {
-        std.debug.print("Failed to format original path for DB: {}\n", .{err});
-        return;
-    };
+    const cfg = queue.global_config.?.*;
+    var orig_path = if (job.staging_path) |stp|
+        job.allocator.dupe(u8, stp) catch return
+    else
+        storage.resolveOriginalPath(job.allocator, cfg, job.username, job.year, job.month, job.uuid, job.extension, job.storage_path) catch |err| {
+            std.debug.print("Failed to resolve original path: {}\n", .{err});
+            return;
+        };
     defer job.allocator.free(orig_path);
 
-    const is_video = std.mem.eql(u8, job.extension, "mp4") or
-                     std.mem.eql(u8, job.extension, "mov") or
-                     std.mem.eql(u8, job.extension, "m4v") or
-                     std.mem.eql(u8, job.extension, "webm") or
-                     std.mem.eql(u8, job.extension, "avi");
-
-    if (is_video) {
+    if (storage.isVideoExtension(job.extension)) {
         processor_video.processVideo(job, &orig_path) catch |err| {
             std.debug.print("Video processing failed: {}\n", .{err});
             return;

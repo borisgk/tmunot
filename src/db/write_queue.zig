@@ -9,34 +9,6 @@ const photos_mod = @import("photos.zig");
 
 // ---- Job payload types -------------------------------------------------
 
-/// Owned copy of a PhotoRecord (all slices allocated from global_allocator).
-pub const OwnedPhotoRecord = struct {
-    uuid: []const u8,
-    username: []const u8,
-    filename: []const u8,
-    extension: []const u8,
-    year: []const u8,
-    month: []const u8,
-    day: []const u8,
-    shooting_date: ?[]const u8,
-    upload_date: []const u8,
-    width: ?i32,
-    height: ?i32,
-    version: i64 = 0,
-
-    pub fn deinit(self: OwnedPhotoRecord, allocator: std.mem.Allocator) void {
-        allocator.free(self.uuid);
-        allocator.free(self.username);
-        allocator.free(self.filename);
-        allocator.free(self.extension);
-        allocator.free(self.year);
-        allocator.free(self.month);
-        allocator.free(self.day);
-        if (self.shooting_date) |sd| allocator.free(sd);
-        allocator.free(self.upload_date);
-    }
-};
-
 /// Owned copy of a PhotoExifRecord with its associated username.
 pub const OwnedPhotoExif = struct {
     username: []const u8,
@@ -76,7 +48,7 @@ pub const OwnedVideoMeta = struct {
 // ---- Tagged-union job --------------------------------------------------
 
 pub const DbWriteJob = union(enum) {
-    insert_photo: OwnedPhotoRecord,
+    insert_photo: photos_mod.PhotoRecord,
     insert_photo_exif: OwnedPhotoExif,
     insert_video_metadata: OwnedVideoMeta,
 };
@@ -125,26 +97,13 @@ fn dequeue() ?*Node {
 
 // ---- Public push API (called from worker OS threads) -------------------
 
-/// Push an insert_photo job. Copies all string fields from `record` into
+/// Push an insert_photo job. Clones all string fields from `record` into
 /// global_allocator so the caller can safely free its own copy immediately after.
 pub fn pushInsertPhoto(record: photos_mod.PhotoRecord) !void {
     const alloc = core.global_allocator;
     const io = core.global_io orelse return error.DbNotInitialized;
 
-    const owned = OwnedPhotoRecord{
-        .uuid          = try alloc.dupe(u8, record.uuid),
-        .username      = try alloc.dupe(u8, record.username),
-        .filename      = try alloc.dupe(u8, record.filename),
-        .extension     = try alloc.dupe(u8, record.extension),
-        .year          = try alloc.dupe(u8, record.year),
-        .month         = try alloc.dupe(u8, record.month),
-        .day           = try alloc.dupe(u8, record.day),
-        .shooting_date = if (record.shooting_date) |sd| try alloc.dupe(u8, sd) else null,
-        .upload_date   = try alloc.dupe(u8, record.upload_date),
-        .width         = record.width,
-        .height        = record.height,
-        .version       = record.version,
-    };
+    const owned = try record.clone(alloc);
 
     const node = try alloc.create(Node);
     node.* = .{ .job = .{ .insert_photo = owned } };
@@ -234,27 +193,11 @@ fn drainLoop(io: std.Io) void {
             defer core.global_allocator.destroy(node);
 
             switch (node.job) {
-                .insert_photo => |owned| {
+                .insert_photo => |*owned| {
                     defer owned.deinit(core.global_allocator);
 
-                    const record = photos_mod.PhotoRecord{
-                        .uuid          = owned.uuid,
-                        .username      = owned.username,
-                        .filename      = owned.filename,
-                        .extension     = owned.extension,
-                        .year          = owned.year,
-                        .month         = owned.month,
-                        .day           = owned.day,
-                        .shooting_date = owned.shooting_date,
-                        .upload_date   = owned.upload_date,
-                        .width         = owned.width,
-                        .height        = owned.height,
-                        .version       = owned.version,
-                    };
-
-                    // Import photos DB module to call insertPhoto
                     const photos_db = @import("photos.zig");
-                    photos_db.insertPhoto(record) catch |err| {
+                    photos_db.insertPhoto(owned.*) catch |err| {
                         std.debug.print("[DB-QUEUE] drain insert_photo uuid={s} -> ERROR: {}\n", .{ owned.uuid, err });
                         continue;
                     };

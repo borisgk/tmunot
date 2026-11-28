@@ -484,7 +484,7 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
             try req.respond("Unauthorized", .{ .status = .unauthorized });
             return;
         }
-        try server_photos.handleChangeDate(req, req_alloc, username.?, target, config);
+        try server_photos.handleChangeDate(req, io, req_alloc, username.?, target, config);
         return;
     }
 

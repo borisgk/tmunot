@@ -175,12 +175,18 @@ test "zembed photos, EXIF, video metadata, albums, cascades, and WAL crash repla
         try testing.expectEqualStrings("p-new", alb_photos[1].uuid);
     }
 
-    // Update date on p-new
-    try photos.updatePhotoDate("alice", "p-new", "2025", "03", "15", "2025-03-15 09:30:00");
+    // Update date + storage_path + sha256 on p-new
+    try photos.updatePhotoDate("alice", "p-new", "2025", "03", "15", "2025-03-15 09:30:00", "alice/2025/03/20250315_093000_new_p-new.mp4");
+    try photos.updatePhotoStorageMeta("alice", "p-new", null, "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567");
     {
         const d = (try photos.getPhotoDate("alice", "p-new", allocator)).?;
         defer allocator.free(d);
         try testing.expectEqualStrings("2025-03-15 09:30:00", d);
+
+        var dup_match = (try photos.findPhotoBySha256("alice", "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567", allocator)).?;
+        defer dup_match.deinit(allocator);
+        try testing.expectEqualStrings("p-new", dup_match.uuid);
+        try testing.expectEqualStrings("alice/2025/03/20250315_093000_new_p-new.mp4", dup_match.storage_path.?);
     }
 
     // Delete p-old -> must cascade EXIF, album_photos link, and clear album cover_photo_uuid
@@ -197,16 +203,12 @@ test "zembed photos, EXIF, video metadata, albums, cascades, and WAL crash repla
 
     {
         const loc = (try photos.getPhotoLocation("p-new", allocator)).?;
-        defer {
-            allocator.free(loc.username);
-            allocator.free(loc.year);
-            allocator.free(loc.month);
-            allocator.free(loc.extension);
-        }
+        defer loc.deinit(allocator);
         try testing.expectEqualStrings("alice", loc.username);
         try testing.expectEqualStrings("2025", loc.year);
         try testing.expectEqualStrings("03", loc.month);
         try testing.expectEqualStrings("mp4", loc.extension);
+        try testing.expectEqualStrings("alice/2025/03/20250315_093000_new_p-new.mp4", loc.storage_path.?);
     }
 
     {

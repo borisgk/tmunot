@@ -5,6 +5,7 @@ const config_mod = @import("../config.zig");
 const exif_mod = @import("../exif.zig");
 const video_meta_mod = @import("../video_meta.zig");
 const regenerate_mod = @import("../processor/regenerate.zig");
+const storage = @import("../storage.zig");
 const util = @import("../util.zig");
 
 pub fn handleGetMetadata(req: *std.http.Server.Request, req_alloc: std.mem.Allocator, username: []const u8, target: []const u8) !void {
@@ -44,8 +45,8 @@ pub fn handleRefreshMetadata(req: *std.http.Server.Request, io: std.Io, req_allo
                 try req.respond("Forbidden", .{ .status = .forbidden });
                 return;
             }
-            const is_video = std.mem.eql(u8, loc.extension, "mp4") or std.mem.eql(u8, loc.extension, "mov") or std.mem.eql(u8, loc.extension, "m4v") or std.mem.eql(u8, loc.extension, "webm") or std.mem.eql(u8, loc.extension, "avi");
-            const orig_path = try std.fmt.allocPrint(req_alloc, "{s}/{s}/{s}/{s}/{s}.{s}", .{ config.originals_dir, loc.username, loc.year, loc.month, photo_uuid, loc.extension });
+            const is_video = storage.isVideoExtension(loc.extension);
+            const orig_path = try storage.resolveOriginalPath(req_alloc, config, loc.username, loc.year, loc.month, photo_uuid, loc.extension, loc.storage_path);
             
             if (is_video) {
                 const video_record = try video_meta_mod.extractVideoMetadata(req_alloc, io, orig_path, photo_uuid);
@@ -112,9 +113,7 @@ pub fn handleGetPhotoDate(req: *std.http.Server.Request, req_alloc: std.mem.Allo
     try req.respond("Bad Request", .{ .status = .bad_request });
 }
 
-extern "c" fn rename(old: [*c]const u8, new: [*c]const u8) c_int;
-
-pub fn handleChangeDate(req: *std.http.Server.Request, req_alloc: std.mem.Allocator, username: []const u8, target: []const u8, config: config_mod.Config) !void {
+pub fn handleChangeDate(req: *std.http.Server.Request, io: std.Io, req_alloc: std.mem.Allocator, username: []const u8, target: []const u8, config: config_mod.Config) !void {
     const raw_photo_uuid = target[12 .. target.len - 5];
     if (raw_photo_uuid.len == 36) {
         const photo_uuid = try req_alloc.dupe(u8, raw_photo_uuid);
@@ -161,49 +160,55 @@ pub fn handleChangeDate(req: *std.http.Server.Request, req_alloc: std.mem.Alloca
                 return;
             }
 
-            const is_video = std.mem.eql(u8, loc.extension, "mp4") or std.mem.eql(u8, loc.extension, "mov") or std.mem.eql(u8, loc.extension, "m4v") or std.mem.eql(u8, loc.extension, "webm") or std.mem.eql(u8, loc.extension, "avi");
+            // Relocate ONLY the original to its new human-readable date path (sharded cache is date-independent!).
+            // Verify move succeeds BEFORE mutating the database so files can never be orphaned.
+            const old_orig_path = try storage.resolveOriginalPath(req_alloc, config, loc.username, loc.year, loc.month, photo_uuid, loc.extension, loc.storage_path);
+            const new_rel_path = try storage.buildOriginalRelPath(
+                req_alloc,
+                loc.username,
+                new_year,
+                new_month,
+                new_day,
+                new_shooting_date,
+                loc.filename,
+                photo_uuid,
+                loc.extension,
+            );
+            const new_orig_path = try std.fmt.allocPrint(req_alloc, "{s}/{s}", .{ config.originals_dir, new_rel_path });
 
+            if (!std.mem.eql(u8, old_orig_path, new_orig_path) and storage.fileExists(io, old_orig_path)) {
+                storage.moveFileSafe(req_alloc, io, old_orig_path, new_orig_path) catch |err| {
+                    std.debug.print("Failed to relocate original '{s}' -> '{s}': {}\n", .{ old_orig_path, new_orig_path, err });
+                    try req.respond("Failed to move original media file", .{ .status = .internal_server_error });
+                    return;
+                };
+                storage.pruneEmptyMonthDir(req_alloc, old_orig_path);
+            }
+
+            // If legacy date-mirrored derivatives still exist (pre-migration), move them into the flat sharded cache now.
             if (!std.mem.eql(u8, loc.year, new_year) or !std.mem.eql(u8, loc.month, new_month)) {
-                // Relocate original
-                const old_orig_path = try std.fmt.allocPrintSentinel(req_alloc, "{s}/{s}/{s}/{s}/{s}.{s}", .{ config.originals_dir, loc.username, loc.year, loc.month, photo_uuid, loc.extension }, 0);
-                const new_orig_dir = try std.fmt.allocPrint(req_alloc, "{s}/{s}/{s}/{s}", .{ config.originals_dir, loc.username, new_year, new_month });
-                const new_orig_path = try std.fmt.allocPrintSentinel(req_alloc, "{s}/{s}.{s}", .{ new_orig_dir, photo_uuid, loc.extension }, 0);
-                
-                server.makeDirPathSync(req_alloc, new_orig_dir) catch {};
-                _ = rename(old_orig_path.ptr, new_orig_path.ptr);
-
+                const is_video = storage.isVideoExtension(loc.extension);
+                const leg_thumb = try storage.legacyThumbPath(req_alloc, config, loc.username, loc.year, loc.month, photo_uuid, loc.extension);
+                const new_thumb = try storage.cacheThumbPath(req_alloc, config, photo_uuid);
+                if (storage.fileExists(io, leg_thumb) and !storage.fileExists(io, new_thumb) and (is_video or std.ascii.eqlIgnoreCase(loc.extension, "jpg") or std.ascii.eqlIgnoreCase(loc.extension, "jpeg"))) {
+                    storage.moveFileSafe(req_alloc, io, leg_thumb, new_thumb) catch {};
+                }
                 if (is_video) {
-                    // thumbnail (.jpg)
-                    const old_thumb = try std.fmt.allocPrintSentinel(req_alloc, "{s}/{s}/{s}/{s}/{s}.jpg", .{ config.thumbnails_dir, loc.username, loc.year, loc.month, photo_uuid }, 0);
-                    const new_thumb_dir = try std.fmt.allocPrint(req_alloc, "{s}/{s}/{s}/{s}", .{ config.thumbnails_dir, loc.username, new_year, new_month });
-                    const new_thumb = try std.fmt.allocPrintSentinel(req_alloc, "{s}/{s}.jpg", .{ new_thumb_dir, photo_uuid }, 0);
-                    server.makeDirPathSync(req_alloc, new_thumb_dir) catch {};
-                    _ = rename(old_thumb.ptr, new_thumb.ptr);
-
-                    // hover preview (.mp4)
-                    const old_hover = try std.fmt.allocPrintSentinel(req_alloc, "{s}/{s}/{s}/{s}/{s}.mp4", .{ config.hover_previews_dir, loc.username, loc.year, loc.month, photo_uuid }, 0);
-                    const new_hover_dir = try std.fmt.allocPrint(req_alloc, "{s}/{s}/{s}/{s}", .{ config.hover_previews_dir, loc.username, new_year, new_month });
-                    const new_hover = try std.fmt.allocPrintSentinel(req_alloc, "{s}/{s}.mp4", .{ new_hover_dir, photo_uuid }, 0);
-                    server.makeDirPathSync(req_alloc, new_hover_dir) catch {};
-                    _ = rename(old_hover.ptr, new_hover.ptr);
-                } else {
-                    // preview
-                    const old_prev = try std.fmt.allocPrintSentinel(req_alloc, "{s}/{s}/{s}/{s}/{s}.{s}", .{ config.previews_dir, loc.username, loc.year, loc.month, photo_uuid, loc.extension }, 0);
-                    const new_prev_dir = try std.fmt.allocPrint(req_alloc, "{s}/{s}/{s}/{s}", .{ config.previews_dir, loc.username, new_year, new_month });
-                    const new_prev = try std.fmt.allocPrintSentinel(req_alloc, "{s}/{s}.{s}", .{ new_prev_dir, photo_uuid, loc.extension }, 0);
-                    server.makeDirPathSync(req_alloc, new_prev_dir) catch {};
-                    _ = rename(old_prev.ptr, new_prev.ptr);
-
-                    // thumbnail
-                    const old_thumb = try std.fmt.allocPrintSentinel(req_alloc, "{s}/{s}/{s}/{s}/{s}.{s}", .{ config.thumbnails_dir, loc.username, loc.year, loc.month, photo_uuid, loc.extension }, 0);
-                    const new_thumb_dir = try std.fmt.allocPrint(req_alloc, "{s}/{s}/{s}/{s}", .{ config.thumbnails_dir, loc.username, new_year, new_month });
-                    const new_thumb = try std.fmt.allocPrintSentinel(req_alloc, "{s}/{s}.{s}", .{ new_thumb_dir, photo_uuid, loc.extension }, 0);
-                    server.makeDirPathSync(req_alloc, new_thumb_dir) catch {};
-                    _ = rename(old_thumb.ptr, new_thumb.ptr);
+                    const leg_hover = try storage.legacyHoverPath(req_alloc, config, loc.username, loc.year, loc.month, photo_uuid);
+                    const new_hover = try storage.cacheHoverPath(req_alloc, config, photo_uuid);
+                    if (storage.fileExists(io, leg_hover) and !storage.fileExists(io, new_hover)) {
+                        storage.moveFileSafe(req_alloc, io, leg_hover, new_hover) catch {};
+                    }
+                } else if (std.ascii.eqlIgnoreCase(loc.extension, "jpg") or std.ascii.eqlIgnoreCase(loc.extension, "jpeg")) {
+                    const leg_prev = try storage.legacyPreviewPath(req_alloc, config, loc.username, loc.year, loc.month, photo_uuid, loc.extension);
+                    const new_prev = try storage.cachePreviewPath(req_alloc, config, photo_uuid);
+                    if (storage.fileExists(io, leg_prev) and !storage.fileExists(io, new_prev)) {
+                        storage.moveFileSafe(req_alloc, io, leg_prev, new_prev) catch {};
+                    }
                 }
             }
 
-            try db.updatePhotoDate(loc.username, photo_uuid, new_year, new_month, new_day, new_shooting_date);
+            try db.updatePhotoDate(loc.username, photo_uuid, new_year, new_month, new_day, new_shooting_date, new_rel_path);
             try req.respond("", .{ .status = .ok });
             return;
         }
@@ -211,26 +216,28 @@ pub fn handleChangeDate(req: *std.http.Server.Request, req_alloc: std.mem.Alloca
     try req.respond("Bad Request", .{ .status = .bad_request });
 }
 
-fn isVideoExtension(ext: []const u8) bool {
-    return std.mem.eql(u8, ext, "mp4") or
-        std.mem.eql(u8, ext, "mov") or
-        std.mem.eql(u8, ext, "m4v") or
-        std.mem.eql(u8, ext, "webm") or
-        std.mem.eql(u8, ext, "avi");
-}
-
 fn deleteMediaFiles(io: std.Io, alloc: std.mem.Allocator, config: config_mod.Config, l: db.LocationRecord, photo_uuid: []const u8) !void {
-    const thumb_ext = if (isVideoExtension(l.extension)) "jpg" else l.extension;
-    const orig_path = try std.fmt.allocPrint(alloc, "{s}/{s}/{s}/{s}/{s}.{s}", .{ config.originals_dir, l.username, l.year, l.month, photo_uuid, l.extension });
-    const prev_path = try std.fmt.allocPrint(alloc, "{s}/{s}/{s}/{s}/{s}.{s}", .{ config.previews_dir, l.username, l.year, l.month, photo_uuid, l.extension });
-    const thumb_path = try std.fmt.allocPrint(alloc, "{s}/{s}/{s}/{s}/{s}.{s}", .{ config.thumbnails_dir, l.username, l.year, l.month, photo_uuid, thumb_ext });
-    const hover_path = try std.fmt.allocPrint(alloc, "{s}/{s}/{s}/{s}/{s}.mp4", .{ config.hover_previews_dir, l.username, l.year, l.month, photo_uuid });
-
     const cwd = std.Io.Dir.cwd();
+
+    const orig_path = try storage.resolveOriginalPath(alloc, config, l.username, l.year, l.month, photo_uuid, l.extension, l.storage_path);
     cwd.deleteFile(io, orig_path) catch |err| if (err != error.FileNotFound) std.debug.print("Failed to delete orig: {}\n", .{err});
-    cwd.deleteFile(io, prev_path) catch |err| if (err != error.FileNotFound) std.debug.print("Failed to delete prev: {}\n", .{err});
-    cwd.deleteFile(io, thumb_path) catch |err| if (err != error.FileNotFound) std.debug.print("Failed to delete thumb: {}\n", .{err});
-    cwd.deleteFile(io, hover_path) catch {};
+    storage.pruneEmptyMonthDir(alloc, orig_path);
+
+    // Delete flat sharded cache derivatives
+    const c_prev = try storage.cachePreviewPath(alloc, config, photo_uuid);
+    const c_thumb = try storage.cacheThumbPath(alloc, config, photo_uuid);
+    const c_hover = try storage.cacheHoverPath(alloc, config, photo_uuid);
+    cwd.deleteFile(io, c_prev) catch {};
+    cwd.deleteFile(io, c_thumb) catch {};
+    cwd.deleteFile(io, c_hover) catch {};
+
+    // Best-effort cleanup of any legacy date-mirrored derivatives
+    const l_prev = try storage.legacyPreviewPath(alloc, config, l.username, l.year, l.month, photo_uuid, l.extension);
+    const l_thumb = try storage.legacyThumbPath(alloc, config, l.username, l.year, l.month, photo_uuid, l.extension);
+    const l_hover = try storage.legacyHoverPath(alloc, config, l.username, l.year, l.month, photo_uuid);
+    cwd.deleteFile(io, l_prev) catch {};
+    cwd.deleteFile(io, l_thumb) catch {};
+    cwd.deleteFile(io, l_hover) catch {};
 }
 
 pub fn handleDeletePhoto(req: *std.http.Server.Request, io: std.Io, req_alloc: std.mem.Allocator, username: []const u8, target: []const u8, config: config_mod.Config) !void {
@@ -333,6 +340,7 @@ pub fn handleRegeneratePhotos(req: *std.http.Server.Request, io: std.Io, req_all
                 l.month,
                 trimmed,
                 l.extension,
+                l.storage_path,
                 false,
             );
             if (res) |outcome| {

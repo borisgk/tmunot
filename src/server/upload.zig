@@ -2,31 +2,11 @@ const std = @import("std");
 
 const config_mod = @import("../config.zig");
 const processor = @import("../processor.zig");
-
+const exif = @import("../exif.zig");
+const storage = @import("../storage.zig");
 const util = @import("../util.zig");
 const db = @import("../db.zig");
 const logger = @import("../logger.zig");
-
-fn generateUuid(allocator: std.mem.Allocator, io: std.Io) ![]const u8 {
-    var bytes: [16]u8 = undefined;
-    try io.randomSecure(&bytes);
-
-    // Version 4
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    // Variant 1
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-
-    return try std.fmt.allocPrint(allocator,
-        "{0x:02}{1x:02}{2x:02}{3x:02}-{4x:02}{5x:02}-{6x:02}{7x:02}-{8x:02}{9x:02}-{10x:02}{11x:02}{12x:02}{13x:02}{14x:02}{15x:02}",
-        .{
-            bytes[0], bytes[1], bytes[2], bytes[3],
-            bytes[4], bytes[5],
-            bytes[6], bytes[7],
-            bytes[8], bytes[9],
-            bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
-        }
-    );
-}
 
 extern "c" fn time(t: ?*i64) i64;
 
@@ -92,7 +72,6 @@ pub fn handleUpload(
         try req.respond("Request body too large or error reading", .{ .status = .payload_too_large });
         return;
     };
-    // body and user are in req_alloc arena, freed on function return.
     const t_received = util.getWallMillis();
 
     // Parse boundary headers
@@ -131,94 +110,111 @@ pub fn handleUpload(
     };
     const file_content = body[file_start .. file_start + delimiter_idx];
 
-    // 2. Determine target file extension
-    const ext = std.fs.path.extension(clean_filename);
-    var ext_lower = try req_alloc.alloc(u8, ext.len);
-    defer req_alloc.free(ext_lower);
-    for (ext, 0..) |c, i| {
-        ext_lower[i] = std.ascii.toLower(c);
-    }
-    const ext_clean = if (std.mem.startsWith(u8, ext_lower, ".")) ext_lower[1..] else ext_lower;
-
-    // Validate extension against allow-list
-    const allowed_exts = [_][]const u8{ "jpg", "jpeg", "png", "gif", "mp4", "mov", "m4v", "webm", "avi" };
-    var is_allowed = false;
-    for (allowed_exts) |allowed| {
-        if (std.mem.eql(u8, ext_clean, allowed)) {
-            is_allowed = true;
-            break;
-        }
-    }
-    if (!is_allowed) {
+    // 2. Normalize and validate extension (.jpeg -> jpg, lowercase)
+    const raw_ext = std.fs.path.extension(clean_filename);
+    const ext_clean = storage.normalizeExtension(raw_ext) orelse {
         try req.respond("Invalid file extension", .{ .status = .bad_request });
-        return;
-    }
-
-        // 3. Resolve calendar metrics (use current time for original photo directory path)
-    const current_time = try getCurrentDateTime(req_alloc);
-    defer req_alloc.free(current_time.year);
-    defer req_alloc.free(current_time.month);
-    defer req_alloc.free(current_time.day);
-    defer req_alloc.free(current_time.iso_str);
-
-    const year = current_time.year;
-    const month = current_time.month;
-    const day = current_time.day;
-
-    // 4. Generate UUID
-    const uuid = try generateUuid(req_alloc, io);
-    defer req_alloc.free(uuid);
-
-    logger.logEvent(uuid, "file received", t_received, t_received);
-
-    // 5. Write original photo to <originals_dir>/<username>/<year>/<month>/<uuid>.<ext>
-    const orig_dir = try std.fmt.allocPrint(req_alloc, "{s}/{s}/{s}/{s}", .{ config.originals_dir, user, year, month });
-    defer req_alloc.free(orig_dir);
-
-    const cwd = std.Io.Dir.cwd();
-    cwd.createDirPath(io, orig_dir) catch |err| {
-        std.debug.print("Failed to create directory {s}: {}\n", .{ orig_dir, err });
-        try req.respond("Internal Server Error", .{ .status = .internal_server_error });
         return;
     };
 
-    const orig_path = try std.fmt.allocPrint(req_alloc, "{s}/{s}.{s}", .{ orig_dir, uuid, ext_clean });
-    defer req_alloc.free(orig_path);
+    // 3. Content-hash deduplication before writing anything to disk
+    const sha256_arr = storage.sha256Hex(file_content);
+    const sha256_slice: []const u8 = &sha256_arr;
+    if (try db.findPhotoBySha256(user, sha256_slice, req_alloc)) |existing| {
+        std.debug.print("Duplicate upload skipped for user '{s}': matches {s} ({s})\n", .{ user, existing.uuid, clean_filename });
+        const dup_resp = try std.fmt.allocPrint(req_alloc,
+            "{{\"status\":\"duplicate\",\"uuid\":\"{s}\",\"ext\":\"{s}\"}}",
+            .{ existing.uuid, existing.extension },
+        );
+        try req.respond(dup_resp, .{
+            .extra_headers = &.{
+                .{ .name = "content-type", .value = "application/json" },
+            },
+        });
+        return;
+    }
 
-    var file = try cwd.createFile(io, orig_path, .{});
-    defer file.close(io);
-    var writer = file.writer(io, &.{});
-    try writer.interface.writeAll(file_content);
+    // 4. Resolve upload timestamp & generate time-ordered UUIDv7
+    const current_time = try getCurrentDateTime(req_alloc);
+    const uuid = try storage.generateUuidV7(req_alloc, io);
+    logger.logEvent(uuid, "file received", t_received, t_received);
 
-    std.debug.print("Saved original file: {s}\n", .{orig_path});
+    var final_year = current_time.year;
+    var final_month = current_time.month;
+    var final_day = current_time.day;
+    var rel_storage_path: ?[]const u8 = null;
+    var staging_path: ?[]const u8 = null;
 
-    // 6. Register job in ActiveJobsRegistry as pending
-    try processor.registerJob(uuid, user, year, month, ext_clean);
+    if (!storage.isVideoExtension(ext_clean)) {
+        // Images: extract EXIF shooting date right in RAM and write ONCE to the final human-readable path.
+        var name_ts: ?[]const u8 = current_time.iso_str;
+        if (exif.extractExifFromBuffer(req_alloc, file_content)) |meta| {
+            if (meta.shooting_date) |sd| {
+                if (sd.len >= 10) {
+                    final_year = sd[0..4];
+                    final_month = sd[5..7];
+                    final_day = sd[8..10];
+                    name_ts = sd;
+                }
+            }
+        } else |_| {}
 
-    // 7. Allocate a FileJob on page_allocator for the background worker queue.
+        const rel = try storage.buildOriginalRelPath(
+            req_alloc,
+            user,
+            final_year,
+            final_month,
+            final_day,
+            name_ts,
+            clean_filename,
+            uuid,
+            ext_clean,
+        );
+        const orig_path = try std.fmt.allocPrint(req_alloc, "{s}/{s}", .{ config.originals_dir, rel });
+        storage.writeFileAtomic(req_alloc, io, orig_path, file_content) catch |err| {
+            std.debug.print("Failed to write original file {s}: {}\n", .{ orig_path, err });
+            try req.respond("Internal Server Error", .{ .status = .internal_server_error });
+            return;
+        };
+        rel_storage_path = rel;
+        std.debug.print("Saved original file: {s}\n", .{orig_path});
+    } else {
+        // Videos: stage once in tmp_dir (avoiding empty upload-date folders), then video.zig probes & moves once.
+        const tmp_path = try storage.tmpStagingPath(req_alloc, config, uuid, ext_clean);
+        storage.writeFileAtomic(req_alloc, io, tmp_path, file_content) catch |err| {
+            std.debug.print("Failed to stage video file {s}: {}\n", .{ tmp_path, err });
+            try req.respond("Internal Server Error", .{ .status = .internal_server_error });
+            return;
+        };
+        staging_path = tmp_path;
+        std.debug.print("Staged video upload: {s}\n", .{tmp_path});
+    }
+
+    // 5. Register job in ActiveJobsRegistry as pending
+    try processor.registerJob(uuid, user, final_year, final_month, ext_clean);
+
+    // 6. Enqueue FileJob for the background worker queue
     const job_alloc = std.heap.page_allocator;
-
     const job = try job_alloc.create(processor.FileJob);
     job.* = .{
         .allocator = job_alloc,
         .uuid = try job_alloc.dupe(u8, uuid),
         .username = try job_alloc.dupe(u8, user),
         .filename = try job_alloc.dupe(u8, clean_filename),
-        .year = try job_alloc.dupe(u8, year),
-        .month = try job_alloc.dupe(u8, month),
-        .day = try job_alloc.dupe(u8, day),
+        .year = try job_alloc.dupe(u8, final_year),
+        .month = try job_alloc.dupe(u8, final_month),
+        .day = try job_alloc.dupe(u8, final_day),
         .upload_date = try job_alloc.dupe(u8, current_time.iso_str),
         .extension = try job_alloc.dupe(u8, ext_clean),
+        .storage_path = if (rel_storage_path) |sp| try job_alloc.dupe(u8, sp) else null,
+        .staging_path = if (staging_path) |stp| try job_alloc.dupe(u8, stp) else null,
+        .sha256 = try job_alloc.dupe(u8, sha256_slice),
         .quality = config.quality,
         .t_start = t_received,
     };
 
-    // Push the job to the background processing queue
     processor.pushJob(job);
 
-    // Wait for the background thumbnail processing to complete
-    // This allows the browser's single XHR POST to act as both the upload AND processing progress,
-    // unifying signaling without requiring SSE.
     while (processor.isJobActive(uuid)) {
         try io.sleep(std.Io.Duration.fromMilliseconds(250), .awake);
     }

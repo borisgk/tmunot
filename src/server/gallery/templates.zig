@@ -1,5 +1,6 @@
 const std = @import("std");
 const db = @import("../../db.zig");
+const storage = @import("../../storage.zig");
 
 pub const YearMonth = struct {
     year: []const u8,
@@ -50,11 +51,7 @@ pub fn renderMediaCard(writer: anytype, r: db.PhotoRecord, idx: usize) !void {
     const loading_attr = if (idx < 12) "" else " loading=\"lazy\"";
     const priority_attr = if (idx < 4) " fetchpriority=\"high\"" else "";
 
-    const is_video = std.mem.eql(u8, r.extension, "mp4") or
-        std.mem.eql(u8, r.extension, "mov") or
-        std.mem.eql(u8, r.extension, "m4v") or
-        std.mem.eql(u8, r.extension, "webm") or
-        std.mem.eql(u8, r.extension, "avi");
+    const is_video = storage.isVideoExtension(r.extension);
 
     var ver_buf: [32]u8 = undefined;
     const ver_q: []const u8 = if (r.version > 0)
@@ -74,19 +71,19 @@ pub fn renderMediaCard(writer: anytype, r: db.PhotoRecord, idx: usize) !void {
             \\            <div class="card-video-play-overlay" aria-hidden="true">
             \\                <svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
             \\            </div>
-            \\            <img src="/thumbnails/{s}.{s}{s}" decoding="async" alt="
-        , .{ r.uuid, ratio, r.uuid, r.extension, ver_q, r.uuid, ver_q, ratio, ratio, r.uuid, r.extension, ver_q });
+            \\            <img src="/thumbnails/{s}.jpg{s}" decoding="async" alt="
+        , .{ r.uuid, ratio, r.uuid, r.extension, ver_q, r.uuid, ver_q, ratio, ratio, r.uuid, ver_q });
     } else {
         try writer.print(
-            \\        <div class="card" data-uuid="{s}" data-ratio="{d:.4}" data-preview="/previews/{s}.{s}{s}" style="flex:{d:.4} 1 calc({d:.4} * var(--target-h));">
+            \\        <div class="card" data-uuid="{s}" data-ratio="{d:.4}" data-preview="/previews/{s}.jpg{s}" style="flex:{d:.4} 1 calc({d:.4} * var(--target-h));">
             \\            <button type="button" class="card-overflow-btn" aria-label="More options">
             \\                <svg viewBox="0 0 24 24"><path d="M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/></svg>
             \\            </button>
             \\            <button type="button" class="card-select-checkbox" aria-label="Select item">
             \\                <svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41L9 16.17z"/></svg>
             \\            </button>
-            \\            <img src="/thumbnails/{s}.{s}{s}" decoding="async" alt="
-        , .{ r.uuid, ratio, r.uuid, r.extension, ver_q, ratio, ratio, r.uuid, r.extension, ver_q });
+            \\            <img src="/thumbnails/{s}.jpg{s}" decoding="async" alt="
+        , .{ r.uuid, ratio, r.uuid, ver_q, ratio, ratio, r.uuid, ver_q });
     }
 
     try writeEscapedHtml(writer, r.filename);
@@ -270,10 +267,10 @@ pub fn renderAlbumCard(
     , .{uuid});
 
     if (cover_uuid) |cu| {
-        const ext = cover_ext orelse "jpg";
+        _ = cover_ext;
         try writer.print(
-            \\    <img src="/thumbnails/{s}.{s}" decoding="async" alt="
-        , .{ cu, ext });
+            \\    <img src="/thumbnails/{s}.jpg" decoding="async" alt="
+        , .{cu});
         try writeEscapedHtml(writer, name);
         try writer.print(
             \\" style="width: 100%; height: 160px; object-fit: cover; border-radius: 12px 12px 0 0;"{s}{s}>
@@ -360,11 +357,11 @@ pub fn renderDynamicStyle(writer: anytype, thumbnail_height: i32) !void {
     try writer.print("<style>:root {{ --target-h: {d}px; --target-h-px: {d}; }}</style>\n", .{ thumbnail_height, thumbnail_height });
 }
 
-pub fn renderPreloadTag(writer: anytype, uuid: []const u8, ext: []const u8, version: i64) !void {
+pub fn renderPreloadTag(writer: anytype, uuid: []const u8, version: i64) !void {
     if (version > 0) {
-        try writer.print("<link rel=\"preload\" as=\"image\" href=\"/thumbnails/{s}.{s}?v={d}\" fetchpriority=\"high\">\n", .{ uuid, ext, version });
+        try writer.print("<link rel=\"preload\" as=\"image\" href=\"/thumbnails/{s}.jpg?v={d}\" fetchpriority=\"high\">\n", .{ uuid, version });
     } else {
-        try writer.print("<link rel=\"preload\" as=\"image\" href=\"/thumbnails/{s}.{s}\" fetchpriority=\"high\">\n", .{ uuid, ext });
+        try writer.print("<link rel=\"preload\" as=\"image\" href=\"/thumbnails/{s}.jpg\" fetchpriority=\"high\">\n", .{uuid});
     }
 }
 
@@ -668,6 +665,14 @@ pub fn renderUsersHtml(writer: anytype) !void {
         \\                        <button type="button" id="btn-regen-missing" class="btn-outline">Missing Only</button>
         \\                        <button type="button" id="btn-regen-all" class="btn-primary">Regenerate All</button>
         \\                    </div>
+        \\                </div>
+        \\                <div style="border-top: 1px solid var(--md-sys-color-outline-variant); margin-top: 20px; padding-top: 20px; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;">
+        \\                    <div>
+        \\                        <h3 style="margin: 0; font-size: 1.1rem; font-weight: 500; color: var(--md-sys-color-on-surface);">Migrate Storage Layout</h3>
+        \\                        <p style="margin: 4px 0 0 0; font-size: 0.9rem; color: var(--md-sys-color-on-surface-variant);">Renames legacy UUID originals to human-readable timestamped filenames, computes SHA-256 hashes, and moves derivatives into the flat sharded cache (idempotent).</p>
+        \\                        <p id="migrate-status" style="margin: 8px 0 0 0; font-size: 0.85rem; font-weight: 500; color: var(--md-sys-color-primary); display: none;"></p>
+        \\                    </div>
+        \\                    <button type="button" id="btn-migrate-storage" class="btn-outline">Migrate Storage</button>
         \\                </div>
         \\            </div>
         \\        </section>

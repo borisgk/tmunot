@@ -101,6 +101,16 @@ pub fn handleProfileApi(req: *std.http.Server.Request, io: std.Io, req_alloc: st
             }
         };
 
+        // Remove previous avatar file if extension changed so old files are not orphaned
+        if (try db.getUser(username, req_alloc)) |existing_user| {
+            if (existing_user.avatar_ext) |old_ext| {
+                if (old_ext.len > 0 and !std.mem.eql(u8, old_ext, ext)) {
+                    const old_path = try std.fmt.allocPrint(req_alloc, "{s}/{s}.{s}", .{ config.avatars_dir, username, old_ext });
+                    cwd.deleteFile(io, old_path) catch {};
+                }
+            }
+        }
+
         const file_path = try std.fmt.allocPrint(req_alloc, "{s}/{s}.{s}", .{ config.avatars_dir, username, ext });
         var file = try cwd.createFile(io, file_path, .{});
         defer file.close(io);

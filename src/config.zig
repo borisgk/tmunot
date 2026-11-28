@@ -24,6 +24,8 @@ const RawConfig = struct {
     previews_dir: ?[]const u8 = null,
     thumbnails_dir: ?[]const u8 = null,
     hover_previews_dir: ?[]const u8 = null,
+    cache_dir: ?[]const u8 = null,
+    tmp_dir: ?[]const u8 = null,
     jwt_secret_path: ?[]const u8 = null,
 };
 
@@ -41,6 +43,8 @@ pub const Config = struct {
     previews_dir: []const u8,
     thumbnails_dir: []const u8,
     hover_previews_dir: []const u8,
+    cache_dir: []const u8,
+    tmp_dir: []const u8,
     jwt_secret_path: []const u8,
 
     pub fn deinit(self: Config, allocator: std.mem.Allocator) void {
@@ -52,6 +56,8 @@ pub const Config = struct {
         allocator.free(self.previews_dir);
         allocator.free(self.thumbnails_dir);
         allocator.free(self.hover_previews_dir);
+        allocator.free(self.cache_dir);
+        allocator.free(self.tmp_dir);
         allocator.free(self.jwt_secret_path);
     }
 };
@@ -111,6 +117,12 @@ fn resolveConfig(allocator: std.mem.Allocator, raw: RawConfig, overrides: CliOve
     const hover_previews_dir = try resolveSubPath(allocator, raw.hover_previews_dir, data_dir, "hover_previews");
     errdefer allocator.free(hover_previews_dir);
 
+    const cache_dir = try resolveSubPath(allocator, raw.cache_dir, data_dir, "cache");
+    errdefer allocator.free(cache_dir);
+
+    const tmp_dir = try resolveSubPath(allocator, raw.tmp_dir, data_dir, "tmp");
+    errdefer allocator.free(tmp_dir);
+
     const jwt_secret_path = try resolveSubPath(allocator, raw.jwt_secret_path, data_dir, "jwt_secret.bin");
     errdefer allocator.free(jwt_secret_path);
 
@@ -131,6 +143,8 @@ fn resolveConfig(allocator: std.mem.Allocator, raw: RawConfig, overrides: CliOve
         .previews_dir = previews_dir,
         .thumbnails_dir = thumbnails_dir,
         .hover_previews_dir = hover_previews_dir,
+        .cache_dir = cache_dir,
+        .tmp_dir = tmp_dir,
         .jwt_secret_path = jwt_secret_path,
     };
 }
@@ -191,6 +205,8 @@ test "parseConfigJson minimal defaults and unknown fields" {
     try testing.expectEqualStrings("./.local/previews", config.previews_dir);
     try testing.expectEqualStrings("./.local/thumbnails", config.thumbnails_dir);
     try testing.expectEqualStrings("./.local/hover_previews", config.hover_previews_dir);
+    try testing.expectEqualStrings("./.local/cache", config.cache_dir);
+    try testing.expectEqualStrings("./.local/tmp", config.tmp_dir);
     try testing.expectEqualStrings("./.local/jwt_secret.bin", config.jwt_secret_path);
 }
 

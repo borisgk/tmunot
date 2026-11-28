@@ -278,6 +278,69 @@
     btnRegenMissing?.addEventListener('click', () => startRegenerateThumbnails(true));
     btnRegenAll?.addEventListener('click', () => startRegenerateThumbnails(false));
 
+    let migratePollTimer = null;
+    const btnMigrate = document.getElementById('btn-migrate-storage');
+
+    async function pollMigrateStatus(announceDone = false) {
+        const statusEl = document.getElementById('migrate-status');
+        try {
+            const res = await fetch('/api/admin/migrate-storage/status');
+            if (!res.ok) return;
+            const st = await res.json();
+            if (st.running) {
+                if (btnMigrate) btnMigrate.disabled = true;
+                if (statusEl) {
+                    statusEl.style.display = 'block';
+                    const totalText = st.total > 0 ? `${st.completed} / ${st.total}` : 'scanning library...';
+                    statusEl.textContent = `Migrating: ${totalText} (migrated: ${st.migrated}, skipped: ${st.skipped}, failed: ${st.failed})`;
+                }
+                if (!migratePollTimer) {
+                    migratePollTimer = setInterval(() => pollMigrateStatus(true), 1000);
+                }
+            } else {
+                if (btnMigrate) btnMigrate.disabled = false;
+                if (migratePollTimer) {
+                    clearInterval(migratePollTimer);
+                    migratePollTimer = null;
+                }
+                if (st.total > 0 && statusEl) {
+                    statusEl.style.display = 'block';
+                    statusEl.textContent = `Last migration: ${st.migrated} migrated, ${st.skipped} already up-to-date, ${st.failed} failed (out of ${st.total}).`;
+                    if (announceDone) {
+                        showToast(`Storage migration finished (${st.migrated} migrated, ${st.failed} failed)`);
+                    }
+                }
+            }
+        } catch (err) {
+            console.error('Failed to poll migration status:', err);
+        }
+    }
+
+    btnMigrate?.addEventListener('click', async () => {
+        if (!confirm('Migrate legacy originals to human-readable filenames and move derivatives into the sharded cache? This is idempotent and safe to re-run.')) return;
+        btnMigrate.disabled = true;
+        try {
+            const res = await fetch('/api/admin/migrate-storage', { method: 'POST' });
+            if (res.status === 409) {
+                showToast('Storage migration is already running.');
+                pollMigrateStatus(true);
+                return;
+            }
+            if (!res.ok) {
+                btnMigrate.disabled = false;
+                showToast('Failed to start storage migration.');
+                return;
+            }
+            showToast('Storage layout migration started.');
+            pollMigrateStatus(true);
+        } catch (err) {
+            console.error(err);
+            btnMigrate.disabled = false;
+            showToast('Error starting storage migration.');
+        }
+    });
+
     loadUsers();
     pollRegenerateStatus(false);
+    pollMigrateStatus(false);
 })();
