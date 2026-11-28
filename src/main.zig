@@ -1,6 +1,5 @@
 const std = @import("std");
 const build_options = @import("build_options");
-const vips = @import("vips.zig");
 const config_mod = @import("config.zig");
 const processor = @import("processor.zig");
 const server = @import("server.zig");
@@ -173,12 +172,6 @@ pub fn main(init: std.process.Init) !void {
         };
     }
 
-    if (vips.vips_init("tmunot") != 0) {
-        std.debug.print("Failed to initialize libvips\n", .{});
-        return error.VipsInitFailed;
-    }
-    defer vips.vips_shutdown();
-
     std.debug.print("Originals dir: {s}\n", .{config.originals_dir});
     std.debug.print("Data dir: {s} (db: {s})\n", .{ config.data_dir, config.db_dir });
     std.debug.print("Quality: {d}, Preview: {d}px, Thumbnail: {d}px\n", .{
@@ -262,4 +255,5 @@ test {
     _ = config_mod;
     _ = server;
     _ = db;
+    _ = @import("imaging/imaging_test.zig");
 }

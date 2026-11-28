@@ -71,7 +71,22 @@ pub const ExifMetadata = struct {
     shooting_date: ?[]const u8, // YYYY-MM-DD HH:MM:SS
     width: ?i32,
     height: ?i32,
+    orientation: u8 = 1, // EXIF Orientation tag (1..8)
 };
+
+fn parseExifOrientation(val_str: []const u8) ?u8 {
+    if (std.mem.eql(u8, val_str, "Top-left")) return 1;
+    if (std.mem.eql(u8, val_str, "Top-right")) return 2;
+    if (std.mem.eql(u8, val_str, "Bottom-right")) return 3;
+    if (std.mem.eql(u8, val_str, "Bottom-left")) return 4;
+    if (std.mem.eql(u8, val_str, "Left-top")) return 5;
+    if (std.mem.eql(u8, val_str, "Right-top")) return 6;
+    if (std.mem.eql(u8, val_str, "Right-bottom")) return 7;
+    if (std.mem.eql(u8, val_str, "Left-bottom")) return 8;
+    const parsed = std.fmt.parseInt(u8, std.mem.trim(u8, val_str, " \t\r\n"), 10) catch return null;
+    if (parsed >= 1 and parsed <= 8) return parsed;
+    return null;
+}
 
 pub fn extractExifFromBuffer(allocator: std.mem.Allocator, buffer: []const u8) !ExifMetadata {
     const data = exif_data_new_from_data(buffer.ptr, @intCast(buffer.len));
@@ -80,6 +95,7 @@ pub fn extractExifFromBuffer(allocator: std.mem.Allocator, buffer: []const u8) !
             .shooting_date = null,
             .width = null,
             .height = null,
+            .orientation = 1,
         };
     }
     defer exif_data_unref(data);
@@ -87,6 +103,8 @@ pub fn extractExifFromBuffer(allocator: std.mem.Allocator, buffer: []const u8) !
     var shooting_date: ?[]const u8 = null;
     var width: ?i32 = null;
     var height: ?i32 = null;
+    var orientation: u8 = 1;
+    var has_ifd0_orientation = false;
     var swap_dimensions = false;
 
     var ifd: c_int = 0;
@@ -116,13 +134,19 @@ pub fn extractExifFromBuffer(allocator: std.mem.Allocator, buffer: []const u8) !
                                 if (iso_date[7] == ':') iso_date[7] = '-';
                                 shooting_date = iso_date;
                             }
-                        } else if (std.mem.eql(u8, tag_name, "PixelXDimension") or (width == null and std.mem.eql(u8, tag_name, "ImageWidth"))) {
+                        } else if (std.mem.eql(u8, tag_name, "PixelXDimension") or (width == null and ifd == 0 and std.mem.eql(u8, tag_name, "ImageWidth"))) {
                             width = std.fmt.parseInt(i32, val_str, 10) catch null;
-                        } else if (std.mem.eql(u8, tag_name, "PixelYDimension") or (height == null and std.mem.eql(u8, tag_name, "ImageLength"))) {
+                        } else if (std.mem.eql(u8, tag_name, "PixelYDimension") or (height == null and ifd == 0 and std.mem.eql(u8, tag_name, "ImageLength"))) {
                             height = std.fmt.parseInt(i32, val_str, 10) catch null;
                         } else if (std.mem.eql(u8, tag_name, "Orientation")) {
-                            if (std.mem.startsWith(u8, val_str, "Left-") or std.mem.startsWith(u8, val_str, "Right-")) {
-                                swap_dimensions = true;
+                            if (ifd == 0 or !has_ifd0_orientation) {
+                                if (parseExifOrientation(val_str)) |ori| {
+                                    orientation = ori;
+                                    if (ifd == 0) has_ifd0_orientation = true;
+                                    swap_dimensions = ori >= 5;
+                                } else if (std.mem.startsWith(u8, val_str, "Left-") or std.mem.startsWith(u8, val_str, "Right-")) {
+                                    swap_dimensions = true;
+                                }
                             }
                         }
                     }
@@ -141,6 +165,7 @@ pub fn extractExifFromBuffer(allocator: std.mem.Allocator, buffer: []const u8) !
         .shooting_date = shooting_date,
         .width = width,
         .height = height,
+        .orientation = orientation,
     };
 }
 

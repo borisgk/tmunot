@@ -3,7 +3,7 @@ const std = @import("std");
 const config_mod = @import("../config.zig");
 const processor = @import("../processor.zig");
 
-const vips = @import("../vips.zig");
+const util = @import("../util.zig");
 const db = @import("../db.zig");
 const logger = @import("../logger.zig");
 
@@ -93,7 +93,7 @@ pub fn handleUpload(
         return;
     };
     // body and user are in req_alloc arena, freed on function return.
-    const t_received = vips.getWallMillis();
+    const t_received = util.getWallMillis();
 
     // Parse boundary headers
     const header_end = std.mem.indexOf(u8, body, "\r\n\r\n") orelse {
@@ -141,7 +141,7 @@ pub fn handleUpload(
     const ext_clean = if (std.mem.startsWith(u8, ext_lower, ".")) ext_lower[1..] else ext_lower;
 
     // Validate extension against allow-list
-    const allowed_exts = [_][]const u8{ "jpg", "jpeg", "png", "webp", "gif", "mp4", "mov", "m4v", "webm", "avi" };
+    const allowed_exts = [_][]const u8{ "jpg", "jpeg", "png", "gif", "mp4", "mov", "m4v", "webm", "avi" };
     var is_allowed = false;
     for (allowed_exts) |allowed| {
         if (std.mem.eql(u8, ext_clean, allowed)) {

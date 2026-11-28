@@ -1,5 +1,4 @@
 const std = @import("std");
-const vips = @import("../vips.zig");
 
 const db = @import("../db.zig");
 const video_meta = @import("../video_meta.zig");
@@ -7,7 +6,6 @@ const queue = @import("queue.zig");
 const media = @import("media.zig");
 
 extern "c" fn rename(old: [*c]const u8, new: [*c]const u8) c_int;
-extern "c" fn unlink(pathname: [*c]const u8) c_int;
 
 const FfprobeStream = struct {
     width: ?i32 = null,
@@ -236,45 +234,7 @@ pub fn processVideo(job: *queue.FileJob, orig_path_ptr: *[]u8) !void {
         std.debug.print("ffmpeg hover preview failed for {s}: {s}\n", .{job.uuid, hover_res.stderr});
     }
 
-    // 4. Extract single static frame at 00:00:02
-    const temp_frame_path = std.fmt.allocPrint(job.allocator, "{s}/{s}/{s}/{s}/{s}_frame.jpg", .{ queue.global_config.?.originals_dir, job.username, job.year, job.month, job.uuid }) catch |err| {
-        std.debug.print("Failed to format temp frame path: {}\n", .{err});
-        return error.FormattingFailed;
-    };
-    defer job.allocator.free(temp_frame_path);
-
-    const temp_frame_path_c = std.fmt.allocPrintSentinel(job.allocator, "{s}", .{temp_frame_path}, 0) catch |err| {
-        std.debug.print("Failed to format temp frame path sentinel: {}\n", .{err});
-        return error.FormattingFailed;
-    };
-    defer {
-        _ = unlink(temp_frame_path_c.ptr);
-        job.allocator.free(temp_frame_path_c);
-    }
-
-    const frame_res = std.process.run(job.allocator, io, .{
-        .argv = &[_][]const u8{
-            // No -noautorotate: ffmpeg auto-rotates based on display matrix metadata.
-            // This ensures the extracted frame is correctly oriented (portrait for portrait videos).
-            "ffmpeg", "-y", "-i", orig_path,
-            "-vframes", "1", "-q:v", "2",
-            temp_frame_path
-        },
-    }) catch |err| {
-        std.debug.print("Failed to run ffmpeg frame extraction: {}\n", .{err});
-        return error.FfmpegFailed;
-    };
-    defer {
-        job.allocator.free(frame_res.stdout);
-        job.allocator.free(frame_res.stderr);
-    }
-
-    if (frame_res.term != .exited or frame_res.term.exited != 0) {
-        std.debug.print("ffmpeg frame extraction failed for {s}: {s}\n", .{job.uuid, frame_res.stderr});
-        return error.FfmpegFrameFailed;
-    }
-
-    // 5. Build static thumbnails using libvips from the extracted frame
+    // 4. Extract and scale static poster thumbnail directly via ffmpeg (no temp file)
     const target_dir = std.fmt.allocPrint(job.allocator, "{s}/{s}/{s}/{s}", .{ queue.global_config.?.thumbnails_dir, job.username, job.year, job.month }) catch |err| {
         std.debug.print("Failed to format thumbnails directory: {}\n", .{err});
         return error.FormattingFailed;
@@ -292,37 +252,44 @@ pub fn processVideo(job: *queue.FileJob, orig_path_ptr: *[]u8) !void {
     };
     defer job.allocator.free(output_path);
 
-    const out_c = std.fmt.allocPrintSentinel(job.allocator, "{s}[Q={d}]", .{ output_path, job.quality }, 0) catch |err| {
-        std.debug.print("Failed to format output path options: {}\n", .{err});
+    const thumb_size = queue.global_config.?.thumbnail_max_size;
+    const thumb_vf = std.fmt.allocPrint(
+        job.allocator,
+        "scale='min({d},iw)':'min({d},ih)':force_original_aspect_ratio=decrease",
+        .{ thumb_size, thumb_size },
+    ) catch |err| {
+        std.debug.print("Failed to format thumbnail scale filter: {}\n", .{err});
         return error.FormattingFailed;
     };
-    defer job.allocator.free(out_c);
+    defer job.allocator.free(thumb_vf);
 
-    var next_img: ?*vips.VipsImage = null;
+    // Map JPEG quality (1..100) roughly to ffmpeg mjpeg qscale (2..10, lower is higher quality).
+    const qscale_str: []const u8 = if (job.quality >= 90) "2" else if (job.quality >= 80) "3" else if (job.quality >= 70) "5" else "7";
 
-    const thumb_size = queue.global_config.?.thumbnail_max_size;
-    const thumb_res = vips.vips_thumbnail(
-        temp_frame_path_c.ptr,
-        &next_img,
-        @as(c_int, thumb_size),
-        "height",
-        @as(c_int, thumb_size),
-        "auto_rotate",
-        @as(c_int, 1),
-        @as(?*anyopaque, null),
-    );
-    if (thumb_res != 0) {
-        std.debug.print("Failed to generate thumbnail for video {s}: {s}\n", .{job.uuid, vips.vips_error_buffer()});
-        return error.VipsThumbnailFailed;
+    const frame_res = std.process.run(job.allocator, io, .{
+        .argv = &[_][]const u8{
+            // No -noautorotate: ffmpeg auto-rotates based on display matrix metadata.
+            // This ensures the extracted thumbnail is correctly oriented (portrait for portrait videos).
+            "ffmpeg", "-y", "-i", orig_path,
+            "-vframes", "1",
+            "-vf", thumb_vf,
+            "-q:v", qscale_str,
+            output_path,
+        },
+    }) catch |err| {
+        std.debug.print("Failed to run ffmpeg thumbnail generation: {}\n", .{err});
+        return error.FfmpegFailed;
+    };
+    defer {
+        job.allocator.free(frame_res.stdout);
+        job.allocator.free(frame_res.stderr);
+    }
+
+    if (frame_res.term != .exited or frame_res.term.exited != 0) {
+        std.debug.print("ffmpeg thumbnail generation failed for {s}: {s}\n", .{ job.uuid, frame_res.stderr });
+        return error.FfmpegFrameFailed;
     }
     std.debug.print("Thumbnail generated: {s}\n", .{output_path});
-    defer if (next_img) |img| vips.g_object_unref(img);
-
-    const write_res = vips.vips_image_write_to_file(next_img, out_c.ptr, @as(?*anyopaque, null));
-    if (write_res != 0) {
-        std.debug.print("Failed to save video thumbnail: {s}\n", .{vips.vips_error_buffer()});
-        return error.VipsWriteFailed;
-    }
 
     // 6. Write video metadata records into SQLite
     const record = db.PhotoRecord{

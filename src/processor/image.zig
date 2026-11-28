@@ -1,5 +1,6 @@
 const std = @import("std");
-const vips = @import("../vips.zig");
+const util = @import("../util.zig");
+const imaging = @import("../imaging.zig");
 const logger = @import("../logger.zig");
 const db = @import("../db.zig");
 const exif = @import("../exif.zig");
@@ -12,7 +13,7 @@ pub fn processImage(job: *queue.FileJob, orig_path_ptr: *[]u8, t_start: f64) !vo
     const io = queue.global_io orelse return error.NoGlobalIo;
     var orig_path = orig_path_ptr.*;
 
-    // Read the original file into memory temporarily to extract EXIF in a closed scope
+    // Read the original file into memory once for EXIF + preview/thumbnail generation
     const file_buf = blk: {
         const cwd = std.Io.Dir.cwd();
         var orig_file = cwd.openFile(io, orig_path, .{}) catch |err| {
@@ -57,27 +58,23 @@ pub fn processImage(job: *queue.FileJob, orig_path_ptr: *[]u8, t_start: f64) !vo
 
             // Only move if it differs from the upload date
             if (!std.mem.eql(u8, shooting_year, job.year) or !std.mem.eql(u8, shooting_month, job.month) or !std.mem.eql(u8, shooting_day, job.day)) {
-                // Construct new originals directory path
                 const new_orig_dir = std.fmt.allocPrint(job.allocator, "{s}/{s}/{s}/{s}", .{ queue.global_config.?.originals_dir, job.username, shooting_year, shooting_month }) catch |err| {
                     std.debug.print("Failed to format new original dir: {}\n", .{err});
                     return error.FormattingFailed;
                 };
                 defer job.allocator.free(new_orig_dir);
 
-                // Create the target folder recursively
                 media.makeDirPathSync(job.allocator, new_orig_dir) catch |err| {
                     std.debug.print("Failed to create folder '{s}': {}\n", .{ new_orig_dir, err });
                     return error.CreateDirFailed;
                 };
 
-                // New original path
                 const new_orig_path = std.fmt.allocPrint(job.allocator, "{s}/{s}.{s}", .{ new_orig_dir, job.uuid, job.extension }) catch |err| {
                     std.debug.print("Failed to format new original path: {}\n", .{err});
                     return error.FormattingFailed;
                 };
                 defer job.allocator.free(new_orig_path);
 
-                // Move file using standard C rename
                 const old_path_c = std.fmt.allocPrintSentinel(job.allocator, "{s}", .{orig_path}, 0) catch |err| {
                     std.debug.print("Failed to format sentinel old path: {}\n", .{err});
                     return error.FormattingFailed;
@@ -97,7 +94,6 @@ pub fn processImage(job: *queue.FileJob, orig_path_ptr: *[]u8, t_start: f64) !vo
 
                 std.debug.print("Moved original from upload date path '{s}' to shooting date path '{s}'\n", .{ orig_path, new_orig_path });
 
-                // Update job properties in memory so subsequent preview/thumbnail generation uses shooting date
                 job.allocator.free(job.year);
                 job.allocator.free(job.month);
                 job.allocator.free(job.day);
@@ -115,7 +111,6 @@ pub fn processImage(job: *queue.FileJob, orig_path_ptr: *[]u8, t_start: f64) !vo
                     return error.OutOfMemory;
                 };
 
-                // Update orig_path in memory to point to the new shooting date original folder path
                 job.allocator.free(orig_path);
                 orig_path = job.allocator.dupe(u8, new_orig_path) catch |err| {
                     std.debug.print("Failed to duplicate new original path: {}\n", .{err});
@@ -126,19 +121,18 @@ pub fn processImage(job: *queue.FileJob, orig_path_ptr: *[]u8, t_start: f64) !vo
         }
     }
 
-    // Determine dimensions in RAM
+    // Determine dimensions in RAM (zero-decode header probe fallback if EXIF omits dimensions)
     var width = metadata.width;
     var height = metadata.height;
     if (width == null or height == null) {
-        const img = vips.vips_image_new_from_buffer(file_buf.ptr, file_buf.len, "", @as(?*anyopaque, null));
-        if (img) |im| {
-            width = vips.vips_image_get_width(im);
-            height = vips.vips_image_get_height(im);
-            vips.g_object_unref(im);
+        if (imaging.probeDimensions(file_buf)) |dims| {
+            const swaps = metadata.orientation >= 5;
+            width = @intCast(if (swaps) dims.height else dims.width);
+            height = @intCast(if (swaps) dims.width else dims.height);
         }
     }
 
-    // Write photo metadata first to satisfy FOREIGN KEY constraints
+    // Write photo metadata first
     const record = db.PhotoRecord{
         .uuid = job.uuid,
         .username = job.username,
@@ -158,7 +152,7 @@ pub fn processImage(job: *queue.FileJob, orig_path_ptr: *[]u8, t_start: f64) !vo
         return error.DbInsertFailed;
     };
 
-    // Extract Full EXIF data for SQLite
+    // Extract Full EXIF data
     const full_exif_record = exif.extractFullExifFromBuffer(job.allocator, file_buf, job.uuid) catch |err| {
         std.debug.print("Failed to extract full EXIF: {}\n", .{err});
         return error.ExifExtractionFailed;
@@ -176,124 +170,115 @@ pub fn processImage(job: *queue.FileJob, orig_path_ptr: *[]u8, t_start: f64) !vo
         std.debug.print("Failed to queue EXIF insert: {}\n", .{err});
     };
 
-    const t_db = vips.getWallMillis();
+    const t_db = util.getWallMillis();
     logger.logEvent(job.uuid, "database updated (bg)", t_start, t_db);
 
-    var current_img: ?*vips.VipsImage = null;
-
     const cfg = queue.global_config.?;
-    const OutputTarget = struct {
-        name: []const u8,
-        base_dir: []const u8,
-        max_size: i32,
+    const preview_max: u32 = @intCast(@max(1, cfg.preview_max_size));
+    const thumb_max: u32 = @intCast(@max(1, cfg.thumbnail_max_size));
+    const quality: u8 = @intCast(std.math.clamp(job.quality, 1, 100));
+
+    // 1. Decode image from RAM (JPEG uses DCT shrink-on-load targeting preview_max)
+    var current_img = imaging.decodeForTarget(job.allocator, file_buf, preview_max) catch |err| {
+        std.debug.print("Failed to decode image '{s}.{s}': {}\n", .{ job.uuid, job.extension, err });
+        return error.ImageDecodeFailed;
     };
-    const targets = [_]OutputTarget{
-        .{ .name = "previews", .base_dir = cfg.previews_dir, .max_size = cfg.preview_max_size },
-        .{ .name = "thumbnails", .base_dir = cfg.thumbnails_dir, .max_size = cfg.thumbnail_max_size },
-    };
+    defer current_img.deinit(job.allocator);
+    const t_dec = util.getWallMillis();
+    logger.logEvent(job.uuid, "image decoded from memory", t_start, t_dec);
 
-    for (targets, 0..) |target, idx| {
-        const target_dir = std.fmt.allocPrint(job.allocator, "{s}/{s}/{s}/{s}", .{ target.base_dir, job.username, job.year, job.month }) catch |err| {
-            std.debug.print("Failed to format target directory: {}\n", .{err});
-            continue;
-        };
-        defer job.allocator.free(target_dir);
-
-        // Recursively create target folder using standard synchronous filesystem call
-        media.makeDirPathSync(job.allocator, target_dir) catch |err| {
-            std.debug.print("Failed to recursively create target path '{s}': {}\n", .{ target_dir, err });
-            continue;
-        };
-
-        // Construct final file path: <base_dir>/<username>/<year>/<month>/<uuid>.<ext>
-        const output_path = std.fmt.allocPrint(job.allocator, "{s}/{s}.{s}", .{ target_dir, job.uuid, job.extension }) catch |err| {
-            std.debug.print("Failed to format output path: {}\n", .{err});
-            continue;
-        };
-        defer job.allocator.free(output_path);
-
-        // Quality and save options formatting: filepath[Q=90]
-        const out_c = std.fmt.allocPrintSentinel(job.allocator, "{s}[Q={d}]", .{ output_path, job.quality }, 0) catch |err| {
-            std.debug.print("Failed to format output path options: {}\n", .{err});
-            continue;
-        };
-        defer job.allocator.free(out_c);
-
-        var next_img: ?*vips.VipsImage = null;
-
-        if (idx == 0) {
-            // First (largest) output: resize from the buffer already in memory (avoids re-reading from disk)
-            const res = vips.vips_thumbnail_buffer(
-                file_buf.ptr,
-                file_buf.len,
-                &next_img,
-                @as(c_int, target.max_size),
-                "height",
-                @as(c_int, target.max_size),
-                "auto_rotate",
-                @as(c_int, 1),
-                @as(?*anyopaque, null),
-            );
-            const t1 = vips.getWallMillis();
-            logger.logEvent(job.uuid, "vips_thumbnail_buffer completed from memory", t_start, t1);
-
-            if (res != 0) {
-                std.debug.print("Failed to read and resize image from file: {s}\n", .{vips.vips_error_buffer()});
-                return error.VipsThumbnailFailed;
-            }
-
-            // Copy to memory for cascading
-            const mem_img = vips.vips_image_copy_memory(next_img);
-            if (next_img) |img| vips.g_object_unref(img);
-            next_img = mem_img;
-            const t2 = vips.getWallMillis();
-            logger.logEvent(job.uuid, "vips_image_copy_memory completed", t_start, t2);
-        } else {
-            // Subsequent outputs: scale from the previous image in memory
-            const res = vips.vips_thumbnail_image(
-                current_img,
-                &next_img,
-                @as(c_int, target.max_size),
-                "height",
-                @as(c_int, target.max_size),
-                "auto_rotate",
-                @as(c_int, 1),
-                @as(?*anyopaque, null),
-            );
-            const t1 = vips.getWallMillis();
-            logger.logEvent(job.uuid, "vips_thumbnail_image completed", t_start, t1);
-
-            if (res != 0) {
-                std.debug.print("Failed to scale image down for '{s}': {s}\n", .{target.name, vips.vips_error_buffer()});
-                if (current_img) |img| vips.g_object_unref(img);
-                return error.VipsThumbnailFailed;
-            }
-        }
-
-        const write_res = vips.vips_image_write_to_file(next_img, out_c.ptr, @as(?*anyopaque, null));
-        const t4 = vips.getWallMillis();
-
-        if (write_res != 0) {
-            std.debug.print("Failed to save image '{s}': {s}\n", .{ output_path, vips.vips_error_buffer() });
-        } else {
-            std.debug.print("[{s}] Resized: {s}.{s} -> {s}\n", .{ target.name, job.uuid, job.extension, output_path });
-            const t_created = vips.getWallMillis();
-            if (std.mem.eql(u8, target.name, "previews")) {
-                logger.logEvent(job.uuid, "vips_image_write_to_file completed (previews)", t_start, t4);
-                logger.logEvent(job.uuid, "preview created", t_start, t_created);
-            } else if (std.mem.eql(u8, target.name, "thumbnails")) {
-                logger.logEvent(job.uuid, "vips_image_write_to_file completed (thumbnails)", t_start, t4);
-                logger.logEvent(job.uuid, "thumbnails created", t_start, t_created);
-            }
-        }
-
-        if (current_img) |img| {
-            vips.g_object_unref(img);
-        }
-        current_img = next_img;
+    // 2. Resize to preview_max and apply EXIF orientation
+    if (imaging.resizeToFit(job.allocator, current_img, preview_max, .catmull_rom) catch |err| {
+        std.debug.print("Failed to resize preview '{s}.{s}': {}\n", .{ job.uuid, job.extension, err });
+        return error.ImageResizeFailed;
+    }) |resized| {
+        current_img.deinit(job.allocator);
+        current_img = resized;
     }
 
-    if (current_img) |img| {
-        vips.g_object_unref(img);
+    if (imaging.applyOrientation(job.allocator, current_img, metadata.orientation) catch |err| {
+        std.debug.print("Failed to orient preview '{s}.{s}': {}\n", .{ job.uuid, job.extension, err });
+        return error.ImageResizeFailed;
+    }) |oriented| {
+        current_img.deinit(job.allocator);
+        current_img = oriented;
+    }
+
+    // 3. Encode and write preview
+    {
+        const preview_dir = std.fmt.allocPrint(job.allocator, "{s}/{s}/{s}/{s}", .{ cfg.previews_dir, job.username, job.year, job.month }) catch |err| {
+            std.debug.print("Failed to format previews directory: {}\n", .{err});
+            return error.FormattingFailed;
+        };
+        defer job.allocator.free(preview_dir);
+
+        media.makeDirPathSync(job.allocator, preview_dir) catch |err| {
+            std.debug.print("Failed to recursively create previews path '{s}': {}\n", .{ preview_dir, err });
+            return error.CreateDirFailed;
+        };
+
+        const preview_path = std.fmt.allocPrint(job.allocator, "{s}/{s}.{s}", .{ preview_dir, job.uuid, job.extension }) catch |err| {
+            std.debug.print("Failed to format preview path: {}\n", .{err});
+            return error.FormattingFailed;
+        };
+        defer job.allocator.free(preview_path);
+
+        const encoded = imaging.encodeByExtension(job.allocator, current_img, job.extension, quality) catch |err| {
+            std.debug.print("Failed to encode preview '{s}': {}\n", .{ preview_path, err });
+            return error.ImageEncodeFailed;
+        };
+        defer job.allocator.free(encoded);
+
+        imaging.writeFileAll(io, preview_path, encoded) catch |err| {
+            std.debug.print("Failed to save preview '{s}': {}\n", .{ preview_path, err });
+            return error.FileWriteFailed;
+        };
+
+        const t_prev = util.getWallMillis();
+        std.debug.print("[previews] Resized: {s}.{s} -> {s}\n", .{ job.uuid, job.extension, preview_path });
+        logger.logEvent(job.uuid, "preview created", t_start, t_prev);
+    }
+
+    // 4. Cascade resize from RAM preview -> thumbnail, encode and write
+    if (imaging.resizeToFit(job.allocator, current_img, thumb_max, .catmull_rom) catch |err| {
+        std.debug.print("Failed to resize thumbnail '{s}.{s}': {}\n", .{ job.uuid, job.extension, err });
+        return error.ImageResizeFailed;
+    }) |thumb| {
+        current_img.deinit(job.allocator);
+        current_img = thumb;
+    }
+
+    {
+        const thumb_dir = std.fmt.allocPrint(job.allocator, "{s}/{s}/{s}/{s}", .{ cfg.thumbnails_dir, job.username, job.year, job.month }) catch |err| {
+            std.debug.print("Failed to format thumbnails directory: {}\n", .{err});
+            return error.FormattingFailed;
+        };
+        defer job.allocator.free(thumb_dir);
+
+        media.makeDirPathSync(job.allocator, thumb_dir) catch |err| {
+            std.debug.print("Failed to recursively create thumbnails path '{s}': {}\n", .{ thumb_dir, err });
+            return error.CreateDirFailed;
+        };
+
+        const thumb_path = std.fmt.allocPrint(job.allocator, "{s}/{s}.{s}", .{ thumb_dir, job.uuid, job.extension }) catch |err| {
+            std.debug.print("Failed to format thumbnail path: {}\n", .{err});
+            return error.FormattingFailed;
+        };
+        defer job.allocator.free(thumb_path);
+
+        const encoded = imaging.encodeByExtension(job.allocator, current_img, job.extension, quality) catch |err| {
+            std.debug.print("Failed to encode thumbnail '{s}': {}\n", .{ thumb_path, err });
+            return error.ImageEncodeFailed;
+        };
+        defer job.allocator.free(encoded);
+
+        imaging.writeFileAll(io, thumb_path, encoded) catch |err| {
+            std.debug.print("Failed to save thumbnail '{s}': {}\n", .{ thumb_path, err });
+            return error.FileWriteFailed;
+        };
+
+        const t_thumb = util.getWallMillis();
+        std.debug.print("[thumbnails] Resized: {s}.{s} -> {s}\n", .{ job.uuid, job.extension, thumb_path });
+        logger.logEvent(job.uuid, "thumbnails created", t_start, t_thumb);
     }
 }

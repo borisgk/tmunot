@@ -8,7 +8,7 @@ The frontend assets (HTML, minified CSS/JS, and fonts) are compiled directly int
 
 ## Features
 
-- ⚡ **High-Performance Image Engine**: Pipelined image decoding, scaling, and thumbnail generation using native `libvips` bindings.
+- ⚡ **High-Performance Pure-Zig Image Engine**: Native Zig JPEG DCT shrink-on-load (`1/2`, `1/4`, `1/8`) decoder, SIMD resizer, fast JPEG encoder, and pure-Zig PNG/GIF codecs — zero `libvips`/`glib` dependencies.
 - 🎬 **Video Hosting & Previews**: Probes and processes uploaded video clips. Generates a 3-second silent AV1-encoded looping preview (transcoded with `ffmpeg`) that plays on hover, plus a static poster thumbnail.
 - 📁 **Chronological Album Management**:
   - Create, view, and manage albums.
@@ -29,12 +29,11 @@ The frontend assets (HTML, minified CSS/JS, and fonts) are compiled directly int
 To build the project, the system must have:
 * **Zig Compiler**: `0.17.1` or newer.
 * **Development Packages** (Debian/Ubuntu or Homebrew on macOS):
-  * `libvips` (`libvips-dev`)
   * `libexif` (`libexif-dev`)
 
 ### Runtime Dependencies
 At runtime, the binary requires the following system dependencies:
-* **Libraries**: `libvips`, `libexif`.
+* **Libraries**: `libexif`.
 * **CLI Tools**: `ffmpeg` and `ffprobe` (must be available in your system `$PATH`).
 
 ---
