@@ -195,6 +195,10 @@ pub fn renderSharedModals(writer: anytype) !void {
         \\            <svg viewBox="0 0 24 24"><path fill="currentColor" d="M20 6h-8l-2-2H4c-1.11 0-1.99.89-1.99 2L2 18c0 1.11.89 2 2 2h16c1.11 0 2-.89 2-2V8c0-1.11-.89-2-2-2zm-1 8h-3v3h-2v-3h-3v-2h3V9h2v3h3v2z"/></svg>
         \\            <span>Add to album</span>
         \\        </button>
+        \\        <button class="md-menu-item" id="menu-regenerate" @click="regenerateSinglePhoto()">
+        \\            <svg viewBox="0 0 24 24"><path fill="currentColor" d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
+        \\            <span>Regenerate Preview</span>
+        \\        </button>
         \\        <button class="md-menu-item md-menu-item--danger" id="menu-delete" @click="deleteSinglePhoto()">
         \\            <svg viewBox="0 0 24 24"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>
         \\            <span>Delete</span>
@@ -299,6 +303,9 @@ pub fn renderSelectionActions(writer: anytype) !void {
         \\      </button>
         \\      <button class="md-selection-icon-btn" id="bulk-add-to-album-btn" @click="openAddToAlbumModal()" title="Add to album" aria-label="Add to album">
         \\          <svg viewBox="0 0 24 24"><path fill="currentColor" d="M20 6h-8l-2-2H4c-1.11 0-1.99.89-1.99 2L2 18c0 1.11.89 2 2 2h16c1.11 0 2-.89 2-2V8c0-1.11-.89-2-2-2zm-1 8h-3v3h-2v-3h-3v-2h3V9h2v3h3v2z"/></svg>
+        \\      </button>
+        \\      <button class="md-selection-icon-btn" id="bulk-regenerate-btn" @click="regenerateSelectedPhotos()" title="Regenerate previews & thumbnails" aria-label="Regenerate previews & thumbnails">
+        \\          <svg viewBox="0 0 24 24"><path fill="currentColor" d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
         \\      </button>
         \\      <button class="md-selection-icon-btn" @click="deleteSelectedPhotos()" title="Delete selected" aria-label="Delete selected" style="color: var(--md-sys-color-error, #ba1a1a);">
         \\          <svg viewBox="0 0 24 24"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>
@@ -817,6 +824,21 @@ pub fn renderUsersHtml(writer: anytype) !void {
         \\                            hx-on::after-request="if(event.detail.successful) { alert('Metadata refresh started in background.'); } else { alert('Failed to start metadata refresh.'); }">
         \\                        Refresh All Metadata
         \\                    </button>
+        \\                </div>
+        \\                <div style="border-top: 1px solid var(--md-sys-color-outline-variant); margin-top: 20px; padding-top: 20px; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;">
+        \\                    <div>
+        \\                        <h3 style="margin: 0; font-size: 1.1rem; font-weight: 500; color: var(--md-sys-color-on-surface);">Regenerate Previews &amp; Thumbnails</h3>
+        \\                        <p style="margin: 4px 0 0 0; font-size: 0.9rem; color: var(--md-sys-color-on-surface-variant);">Rebuilds image previews/thumbnails and video posters/hover clips from originals using current quality and size settings (2 background workers).</p>
+        \\                        <p id="regen-status" style="margin: 8px 0 0 0; font-size: 0.85rem; font-weight: 500; color: var(--md-sys-color-primary); display: none;"></p>
+        \\                    </div>
+        \\                    <div style="display: flex; gap: 10px; flex-shrink: 0;">
+        \\                        <button id="btn-regen-missing" class="btn-text" style="border: 1px solid var(--md-sys-color-outline);" onclick="startRegenerateThumbnails(true)">
+        \\                            Missing Only
+        \\                        </button>
+        \\                        <button id="btn-regen-all" class="btn-primary" onclick="startRegenerateThumbnails(false)">
+        \\                            Regenerate All
+        \\                        </button>
+        \\                    </div>
         \\                </div>
         \\            </div>
         \\        </section>

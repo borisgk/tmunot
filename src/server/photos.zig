@@ -4,6 +4,7 @@ const server = @import("../server.zig");
 const config_mod = @import("../config.zig");
 const exif_mod = @import("../exif.zig");
 const video_meta_mod = @import("../video_meta.zig");
+const regenerate_mod = @import("../processor/regenerate.zig");
 
 pub fn handleGetMetadata(req: *std.http.Server.Request, req_alloc: std.mem.Allocator, username: []const u8, target: []const u8) !void {
     const photo_uuid = target[12 .. target.len - 9];
@@ -294,6 +295,72 @@ pub fn handleDeleteBatch(req: *std.http.Server.Request, io: std.Io, req_alloc: s
         .status = .ok,
         .extra_headers = &.{
             .{ .name = "HX-Redirect", .value = "/" },
+        },
+    });
+}
+
+pub fn handleRegeneratePhotos(req: *std.http.Server.Request, io: std.Io, req_alloc: std.mem.Allocator, username: []const u8, config: config_mod.Config) !void {
+    var buf: [4096]u8 = undefined;
+    var r = req.readerExpectNone(&buf);
+    const body_str = r.allocRemaining(req_alloc, .limited(1024 * 1024)) catch {
+        try req.respond("Bad Request", .{ .status = .bad_request });
+        return;
+    };
+    defer req_alloc.free(body_str);
+
+    const RegenReq = struct {
+        uuids: []const []const u8,
+    };
+    const parsed = std.json.parseFromSlice(RegenReq, req_alloc, body_str, .{ .ignore_unknown_fields = true }) catch {
+        try req.respond("Invalid JSON", .{ .status = .bad_request });
+        return;
+    };
+    defer parsed.deinit();
+
+    var regenerated: usize = 0;
+    var skipped: usize = 0;
+    var failed: usize = 0;
+
+    for (parsed.value.uuids) |uuid| {
+        const trimmed = std.mem.trim(u8, uuid, " ");
+        if (trimmed.len != 36) continue;
+
+        const loc = try db.getPhotoLocationForUser(username, trimmed, req_alloc);
+        if (loc) |l| {
+            if (!std.mem.eql(u8, l.username, username)) continue;
+            const res = regenerate_mod.regenerateSingle(
+                req_alloc,
+                io,
+                config,
+                l.username,
+                l.year,
+                l.month,
+                trimmed,
+                l.extension,
+                false,
+            );
+            if (res) |outcome| {
+                switch (outcome) {
+                    .regenerated => regenerated += 1,
+                    .skipped => skipped += 1,
+                }
+            } else |err| {
+                std.debug.print("Failed to regenerate {s}: {}\n", .{ trimmed, err });
+                failed += 1;
+            }
+        } else {
+            failed += 1;
+        }
+    }
+
+    const resp = try std.fmt.allocPrint(
+        req_alloc,
+        "{{\"regenerated\":{d},\"skipped\":{d},\"failed\":{d}}}",
+        .{ regenerated, skipped, failed },
+    );
+    try req.respond(resp, .{
+        .extra_headers = &.{
+            .{ .name = "content-type", .value = "application/json" },
         },
     });
 }

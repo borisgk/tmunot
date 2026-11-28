@@ -262,4 +262,5 @@ test {
     _ = video_meta;
     _ = @import("exif.zig");
     _ = @import("imaging/imaging_test.zig");
+    _ = @import("processor/regenerate.zig");
 }

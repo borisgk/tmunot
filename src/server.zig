@@ -399,6 +399,15 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
         return;
     }
 
+    if (req.head.method == .POST and std.mem.eql(u8, target, "/api/photos/regenerate")) {
+        if (!is_authenticated or username == null) {
+            try req.respond("Unauthorized", .{ .status = .unauthorized });
+            return;
+        }
+        try server_photos.handleRegeneratePhotos(req, io, req_alloc, username.?, config);
+        return;
+    }
+
     if (req.head.method == .GET and std.mem.startsWith(u8, target, "/api/photos/") and std.mem.endsWith(u8, target, "/metadata")) {
         if (!is_authenticated or username == null) {
             try req.respond("Unauthorized", .{ .status = .unauthorized });

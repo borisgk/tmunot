@@ -208,4 +208,81 @@ window.deleteUser = async (username) => {
     }
 };
 
+let regenPollTimer = null;
+
+function setRegenButtonsDisabled(disabled) {
+    const btnAll = document.getElementById('btn-regen-all');
+    const btnMissing = document.getElementById('btn-regen-missing');
+    if (btnAll) btnAll.disabled = disabled;
+    if (btnMissing) btnMissing.disabled = disabled;
+}
+
+async function pollRegenerateStatus(announceDone = false) {
+    const statusEl = document.getElementById('regen-status');
+    try {
+        const res = await fetch('/api/admin/regenerate-thumbnails/status');
+        if (!res.ok) return;
+        const st = await res.json();
+        if (st.running) {
+            setRegenButtonsDisabled(true);
+            if (statusEl) {
+                statusEl.style.display = 'block';
+                const totalText = st.total > 0 ? `${st.completed} / ${st.total}` : 'scanning library...';
+                statusEl.textContent = `Regenerating: ${totalText} (skipped: ${st.skipped}, failed: ${st.failed})`;
+            }
+            if (!regenPollTimer) {
+                regenPollTimer = setInterval(() => pollRegenerateStatus(true), 1500);
+            }
+        } else {
+            setRegenButtonsDisabled(false);
+            if (regenPollTimer) {
+                clearInterval(regenPollTimer);
+                regenPollTimer = null;
+            }
+            if (st.total > 0 && statusEl) {
+                statusEl.style.display = 'block';
+                const rebuilt = Math.max(0, st.completed - st.skipped - st.failed);
+                statusEl.textContent = `Last run complete: ${rebuilt} regenerated, ${st.skipped} skipped, ${st.failed} failed (out of ${st.total}).`;
+                if (announceDone) {
+                    showToast(`Regeneration finished (${rebuilt} rebuilt, ${st.failed} failed)`);
+                }
+            }
+        }
+    } catch (e) {
+        console.error('Failed to poll regeneration status:', e);
+    }
+}
+
+window.startRegenerateThumbnails = async (missingOnly) => {
+    const promptMsg = missingOnly
+        ? 'Generate any missing previews and thumbnails across all users?'
+        : 'Regenerate ALL previews and thumbnails across all users? This will run in the background.';
+    if (!confirm(promptMsg)) return;
+
+    setRegenButtonsDisabled(true);
+    try {
+        const url = missingOnly
+            ? '/api/admin/regenerate-thumbnails?missing_only=1'
+            : '/api/admin/regenerate-thumbnails';
+        const res = await fetch(url, { method: 'POST' });
+        if (res.status === 409) {
+            showToast('Regeneration is already running.');
+            pollRegenerateStatus(true);
+            return;
+        }
+        if (!res.ok) {
+            setRegenButtonsDisabled(false);
+            showToast('Failed to start regeneration.');
+            return;
+        }
+        showToast('Preview & thumbnail regeneration started.');
+        pollRegenerateStatus(true);
+    } catch (e) {
+        console.error(e);
+        setRegenButtonsDisabled(false);
+        showToast('Error starting regeneration.');
+    }
+};
+
 loadUsers();
+pollRegenerateStatus(false);

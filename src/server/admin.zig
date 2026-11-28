@@ -2,6 +2,7 @@ const std = @import("std");
 const auth = @import("../auth.zig");
 const config_mod = @import("../config.zig");
 const refresh_mod = @import("../processor/refresh.zig");
+const regenerate_mod = @import("../processor/regenerate.zig");
 
 pub fn handleAdminApi(req: *std.http.Server.Request, io: std.Io, req_alloc: std.mem.Allocator, auth_ctx: *auth.AuthContext, config: config_mod.Config, username: []const u8) !void {
     const target = req.head.target;
@@ -16,6 +17,42 @@ pub fn handleAdminApi(req: *std.http.Server.Request, io: std.Io, req_alloc: std.
 
         try req.respond("{\"status\":\"started\"}", .{
             .extra_headers = &.{ .{ .name = "content-type", .value = "application/json" } },
+        });
+        return;
+    }
+
+    // POST /api/admin/regenerate-thumbnails (?missing_only=1 optional)
+    if (req.head.method == .POST and std.mem.startsWith(u8, target, "/api/admin/regenerate-thumbnails")) {
+        const only_missing = std.mem.indexOf(u8, target, "missing_only=1") != null or
+            std.mem.indexOf(u8, target, "missing_only=true") != null;
+        const started = try regenerate_mod.startRegenerateAll(io, auth_ctx, config, only_missing);
+        if (!started) {
+            try req.respond("{\"status\":\"already_running\"}", .{
+                .status = .conflict,
+                .extra_headers = &.{ .{ .name = "content-type", .value = "application/json" } },
+            });
+            return;
+        }
+        try req.respond("{\"status\":\"started\"}", .{
+            .status = .accepted,
+            .extra_headers = &.{ .{ .name = "content-type", .value = "application/json" } },
+        });
+        return;
+    }
+
+    // GET /api/admin/regenerate-thumbnails/status
+    if (req.head.method == .GET and std.mem.eql(u8, target, "/api/admin/regenerate-thumbnails/status")) {
+        const st = regenerate_mod.getStatus();
+        const body = try std.fmt.allocPrint(
+            req_alloc,
+            "{{\"running\":{},\"total\":{d},\"completed\":{d},\"skipped\":{d},\"failed\":{d}}}",
+            .{ st.running, st.total, st.completed, st.skipped, st.failed },
+        );
+        try req.respond(body, .{
+            .extra_headers = &.{
+                .{ .name = "content-type", .value = "application/json" },
+                .{ .name = "cache-control", .value = "no-cache" },
+            },
         });
         return;
     }

@@ -19,8 +19,12 @@ pub fn serveStaticFile(allocator: std.mem.Allocator, req: *std.http.Server.Reque
             return true;
         }
 
-        // Decode URL encoding (e.g. %20 -> space)
-        const decoded_target = try server.decodeUrl(alloc, target);
+        // Decode URL encoding (e.g. %20 -> space) and strip any cache-busting query string (?v=...)
+        const decoded_full = try server.decodeUrl(alloc, target);
+        const decoded_target = if (std.mem.indexOfScalar(u8, decoded_full, '?')) |q_idx|
+            decoded_full[0..q_idx]
+        else
+            decoded_full;
 
         var type_segment: []const u8 = undefined;
         var suffix: []const u8 = undefined;
@@ -42,14 +46,13 @@ pub fn serveStaticFile(allocator: std.mem.Allocator, req: *std.http.Server.Reque
         };
         const uuid = suffix[0..dot_idx];
 
-        // Shield SQLite from polling: if the job is active in registry, return 404 immediately
+        // Shield DB from polling: if the job is active in registry, return 404 immediately
         if (try processor.getActiveJob(uuid, alloc)) |_| {
             try req.respond("Not Found", .{ .status = .not_found });
             return true;
         }
 
-        // Retrieve properties from SQLite — query only the authenticated user's database
-        // This enforces ownership (user can only view their own photos) and avoids scanning all DBs
+        // Retrieve properties from DB — query only the authenticated user's database
         if (username == null) {
             try req.respond("Unauthorized", .{ .status = .unauthorized });
             return true;
@@ -60,7 +63,7 @@ pub fn serveStaticFile(allocator: std.mem.Allocator, req: *std.http.Server.Reque
             return true;
         }
 
-        // Conditional Request validation for aggressive browser caching (F5/Reload support)
+        // Parse conditional & Range headers
         var if_none_match: ?[]const u8 = null;
         var range_str: ?[]const u8 = null;
         var header_it = req.iterateHeaders();
@@ -72,28 +75,7 @@ pub fn serveStaticFile(allocator: std.mem.Allocator, req: *std.http.Server.Reque
             }
         }
 
-        const etag_val = try std.fmt.allocPrint(alloc, "\"{s}\"", .{uuid});
-
-        if (if_none_match) |etag| {
-            var clean_etag = etag;
-            if (std.mem.startsWith(u8, clean_etag, "W/") or std.mem.startsWith(u8, clean_etag, "w/")) {
-                clean_etag = clean_etag[2..];
-            }
-            clean_etag = std.mem.trim(u8, clean_etag, " \"");
-
-            if (std.mem.eql(u8, clean_etag, uuid)) {
-                try req.respond("", .{
-                    .status = .not_modified,
-                    .extra_headers = &.{
-                        .{ .name = "Cache-Control", .value = "public, max-age=31536000, immutable" },
-                        .{ .name = "ETag", .value = etag_val },
-                    },
-                });
-                return true;
-            }
-        }
-
-        // Reconstruct local chronological user path: photos/<username>/<type>/<year>/<month>/<uuid>.<extension>
+        // Reconstruct local chronological user path: <base_dir>/<username>/<year>/<month>/<uuid>.<ext>
         const is_video = std.mem.eql(u8, loc.?.extension, "mp4") or
                          std.mem.eql(u8, loc.?.extension, "mov") or
                          std.mem.eql(u8, loc.?.extension, "m4v") or
@@ -155,6 +137,29 @@ pub fn serveStaticFile(allocator: std.mem.Allocator, req: *std.http.Server.Reque
             try req.respond("Internal Error", .{ .status = .internal_server_error });
             return true;
         };
+
+        // Include mtime & size in ETag so regenerated previews/thumbnails automatically invalidate cache
+        const etag_inner = try std.fmt.allocPrint(alloc, "{s}-{d}-{d}", .{ uuid, stat.mtime.toSeconds(), stat.size });
+        const etag_val = try std.fmt.allocPrint(alloc, "\"{s}\"", .{etag_inner});
+
+        if (if_none_match) |etag| {
+            var clean_etag = etag;
+            if (std.mem.startsWith(u8, clean_etag, "W/") or std.mem.startsWith(u8, clean_etag, "w/")) {
+                clean_etag = clean_etag[2..];
+            }
+            clean_etag = std.mem.trim(u8, clean_etag, " \"");
+
+            if (std.mem.eql(u8, clean_etag, etag_inner)) {
+                try req.respond("", .{
+                    .status = .not_modified,
+                    .extra_headers = &.{
+                        .{ .name = "Cache-Control", .value = "public, max-age=86400" },
+                        .{ .name = "ETag", .value = etag_val },
+                    },
+                });
+                return true;
+            }
+        }
 
         const is_png = std.mem.eql(u8, loc.?.extension, "png");
         const mime_type = if (is_hover and !served_original_fallback)
@@ -219,7 +224,7 @@ pub fn serveStaticFile(allocator: std.mem.Allocator, req: *std.http.Server.Reque
         var extra_headers_count: usize = 0;
         
         extra_headers_buf[extra_headers_count] = .{ .name = "Content-Type", .value = mime_type }; extra_headers_count += 1;
-        extra_headers_buf[extra_headers_count] = .{ .name = "Cache-Control", .value = "public, max-age=31536000, immutable" }; extra_headers_count += 1;
+        extra_headers_buf[extra_headers_count] = .{ .name = "Cache-Control", .value = "public, max-age=86400" }; extra_headers_count += 1;
         extra_headers_buf[extra_headers_count] = .{ .name = "ETag", .value = etag_val }; extra_headers_count += 1;
         extra_headers_buf[extra_headers_count] = .{ .name = "Accept-Ranges", .value = "bytes" }; extra_headers_count += 1;
 

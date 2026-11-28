@@ -280,6 +280,52 @@ document.addEventListener('alpine:init', () => {
             if (!confirm(`Are you sure you want to delete ${label}?`)) return;
             await this.deletePhotosByUuids(uuids);
         },
+        async regenerateSinglePhoto() {
+            const uuid = this.activeMenuPhoto;
+            this.closeMenu();
+            if (!uuid) return;
+            await this.regeneratePhotosByUuids([uuid]);
+        },
+        async regenerateSelectedPhotos() {
+            const uuids = [...this.selectedPhotos];
+            if (uuids.length === 0) return;
+            await this.regeneratePhotosByUuids(uuids);
+        },
+        async regeneratePhotosByUuids(uuids) {
+            showToast(uuids.length === 1 ? 'Regenerating preview & thumbnail...' : `Regenerating ${uuids.length} items...`);
+            try {
+                const res = await fetch('/api/photos/regenerate', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ uuids })
+                });
+                if (res.ok) {
+                    const data = await res.json();
+                    const ts = Date.now();
+                    for (const uuid of uuids) {
+                        const card = document.querySelector(`[data-uuid="${uuid}"]`);
+                        if (card) {
+                            const img = card.querySelector('img');
+                            if (img && img.src) {
+                                const base = img.src.split('?')[0];
+                                img.src = `${base}?v=${ts}`;
+                            }
+                        }
+                    }
+                    this.clearSelection();
+                    const msg = data.failed > 0
+                        ? `Regenerated ${data.regenerated} (${data.failed} failed)`
+                        : `Regenerated ${data.regenerated} preview${data.regenerated === 1 ? '' : 's'} & thumbnail${data.regenerated === 1 ? '' : 's'}`;
+                    showToast(msg);
+                } else {
+                    const text = await res.text();
+                    alert(`Failed to regenerate: ${text || res.status}`);
+                }
+            } catch (e) {
+                console.error(e);
+                alert('Error regenerating previews.');
+            }
+        },
         async deletePhotosByUuids(uuids) {
             try {
                 const body = `uuids=${encodeURIComponent(uuids.join(','))}`;
