@@ -42,12 +42,16 @@ pub fn processImage(job: *queue.FileJob, orig_path_ptr: *[]u8, t_start: f64) !vo
     };
     defer job.allocator.free(file_buf);
 
-    // Extract EXIF data from RAM buffer
-    const metadata = exif.extractExifFromBuffer(job.allocator, file_buf) catch |err| {
+    // Extract core EXIF metadata and full PhotoExifRecord in a single pure-Zig pass
+    var exif_both = exif.extractBothFromBuffer(job.allocator, file_buf, job.uuid) catch |err| {
         std.debug.print("Failed to extract EXIF: {}\n", .{err});
         return error.ExifExtractionFailed;
     };
-    defer if (metadata.shooting_date) |sd| job.allocator.free(sd);
+    defer {
+        if (exif_both.metadata.shooting_date) |sd| job.allocator.free(sd);
+        exif.freeRecord(job.allocator, &exif_both.record);
+    }
+    const metadata = exif_both.metadata;
 
     // If a shooting date exists, use it to organize folder paths and DB entries (Year/Month)
     if (metadata.shooting_date) |sd| {
@@ -152,21 +156,8 @@ pub fn processImage(job: *queue.FileJob, orig_path_ptr: *[]u8, t_start: f64) !vo
         return error.DbInsertFailed;
     };
 
-    // Extract Full EXIF data
-    const full_exif_record = exif.extractFullExifFromBuffer(job.allocator, file_buf, job.uuid) catch |err| {
-        std.debug.print("Failed to extract full EXIF: {}\n", .{err});
-        return error.ExifExtractionFailed;
-    };
-    defer {
-        @setEvalBranchQuota(10000);
-        inline for (comptime std.meta.fieldNames(db.PhotoExifRecord)) |field_name| {
-            if (comptime !std.mem.eql(u8, field_name, "uuid")) {
-                if (@field(full_exif_record, field_name)) |v| job.allocator.free(v);
-            }
-        }
-        job.allocator.free(full_exif_record.uuid);
-    }
-    db.pushDbInsertPhotoExif(job.username, full_exif_record) catch |err| {
+    // Queue full EXIF record (already parsed in the single pass above)
+    db.pushDbInsertPhotoExif(job.username, exif_both.record) catch |err| {
         std.debug.print("Failed to queue EXIF insert: {}\n", .{err});
     };
 

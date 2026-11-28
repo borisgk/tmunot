@@ -7,116 +7,20 @@ const media = @import("media.zig");
 
 extern "c" fn rename(old: [*c]const u8, new: [*c]const u8) c_int;
 
-const FfprobeStream = struct {
-    width: ?i32 = null,
-    height: ?i32 = null,
-    side_data_list: ?[]struct {
-        // ffprobe outputs rotation as a float (e.g. -90.000000) derived from display matrix
-        rotation: ?f64 = null,
-    } = null,
-    tags: ?struct {
-        // Android devices often store rotation in stream tags instead of side_data
-        rotate: ?[]const u8 = null,
-    } = null,
-};
-const FfprobeFormat = struct {
-    tags: ?struct {
-        creation_time: ?[]const u8 = null,
-    } = null,
-};
-const FfprobeResult = struct {
-    streams: ?[]FfprobeStream = null,
-    format: ?FfprobeFormat = null,
-};
-
 pub fn processVideo(job: *queue.FileJob, orig_path_ptr: *[]u8) !void {
     const io = queue.global_io orelse return error.NoGlobalIo;
     var orig_path = orig_path_ptr.*;
 
-    var shooting_date_opt: ?[]const u8 = null;
-    var width: ?i32 = null;
-    var height: ?i32 = null;
-    var rot: i32 = 0;
+    // 1. Single-pass metadata probe (1 ffprobe call if available, else pure-Zig MP4/MOV header probe)
+    var probed = try video_meta.probeVideo(job.allocator, io, orig_path, job.uuid);
+    defer probed.deinit(job.allocator);
 
-    // 1. Run ffprobe to get metadata
-    // Use -show_streams -show_format so that side_data_list includes the derived
-    // `rotation` integer field. With -show_entries stream_side_data=displaymatrix,
-    // ffprobe only outputs the raw matrix bytes, not the computed rotation value.
-    const ffprobe_res = std.process.run(job.allocator, io, .{
-        .argv = &[_][]const u8{
-            "ffprobe", "-v", "error", "-select_streams", "v:0",
-            "-show_streams", "-show_format",
-            "-of", "json", orig_path
-        },
-    }) catch |err| blk: {
-        std.debug.print("Failed to run ffprobe: {}\n", .{err});
-        break :blk null;
-    };
+    const width = probed.width;
+    const height = probed.height;
+    const rot = probed.rotation;
+    const shooting_date_opt = probed.shooting_date;
 
-    if (ffprobe_res) |res| {
-        defer {
-            job.allocator.free(res.stdout);
-            job.allocator.free(res.stderr);
-        }
-
-        if (res.term == .exited and res.term.exited == 0) {
-            const parsed = std.json.parseFromSlice(FfprobeResult, job.allocator, res.stdout, .{ .ignore_unknown_fields = true }) catch |err| blk: {
-                std.debug.print("Failed to parse ffprobe json: {}\n", .{err});
-                break :blk null;
-            };
-            if (parsed) |p| {
-                defer p.deinit();
-                const val = p.value;
-                if (val.streams) |streams| {
-                    if (streams.len > 0) {
-                        var w = streams[0].width orelse 640;
-                        var h = streams[0].height orelse 480;
-                        // Primary: rotation from display matrix side_data
-                        if (streams[0].side_data_list) |sdl| {
-                            if (sdl.len > 0) {
-                                if (sdl[0].rotation) |r| {
-                                    rot = @intFromFloat(r);
-                                }
-                            }
-                        }
-                        // Fallback: stream tags (common on Android devices)
-                        if (rot == 0) {
-                            if (streams[0].tags) |tags| {
-                                if (tags.rotate) |rotate_str| {
-                                    rot = std.fmt.parseInt(i32, rotate_str, 10) catch 0;
-                                }
-                            }
-                        }
-                        if (rot == 90 or rot == -90 or rot == 270 or rot == -270) {
-                            const temp = w;
-                            w = h;
-                            h = temp;
-                        }
-                        width = w;
-                        height = h;
-                    }
-                }
-
-                if (val.format) |fmt| {
-                    if (fmt.tags) |tags| {
-                        if (tags.creation_time) |ct| {
-                            if (ct.len >= 19) {
-                                const date_buf = job.allocator.alloc(u8, 19) catch null;
-                                if (date_buf) |db_slice| {
-                                    @memcpy(db_slice[0..10], ct[0..10]);
-                                    db_slice[10] = ' ';
-                                    @memcpy(db_slice[11..19], ct[11..19]);
-                                    shooting_date_opt = db_slice;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // If a shooting date exists, organize folder paths and DB entries chronologically
+    // 2. If a shooting date exists, organize folder paths and DB entries chronologically
     if (shooting_date_opt) |sd| {
         if (sd.len >= 10) {
             const shooting_year = sd[0..4];
@@ -187,111 +91,15 @@ pub fn processVideo(job: *queue.FileJob, orig_path_ptr: *[]u8) !void {
         }
     }
 
-    // 2. Transcode 3-second looping silent hover preview (hover_previews/YYYY/MM/<uuid>.mp4)
-    const hover_dir = std.fmt.allocPrint(job.allocator, "{s}/{s}/{s}/{s}", .{ queue.global_config.?.hover_previews_dir, job.username, job.year, job.month }) catch |err| {
-        std.debug.print("Failed to format hover previews dir: {}\n", .{err});
-        return error.FormattingFailed;
-    };
-    defer job.allocator.free(hover_dir);
-
-    media.makeDirPathSync(job.allocator, hover_dir) catch |err| {
-        std.debug.print("Failed to create hover folder '{s}': {}\n", .{ hover_dir, err });
-        return error.CreateDirFailed;
-    };
-
-    const hover_path = std.fmt.allocPrint(job.allocator, "{s}/{s}.mp4", .{ hover_dir, job.uuid }) catch |err| {
-        std.debug.print("Failed to format hover path: {}\n", .{err});
-        return error.FormattingFailed;
-    };
-    defer job.allocator.free(hover_path);
-
-    std.debug.print("Generating silent hover preview and thumbnail for: {s}.{s} (rot={d})\n", .{job.uuid, job.extension, rot});
-
-    // ffmpeg applies rotation automatically without -noautorotate.
-    // Scale to max 640px on the longer side while preserving aspect ratio.
-    // For portrait video (|rot|==90/270): height is longer, limit by height.
-    // For landscape or no rotation: width is longer, limit by width.
-    const is_portrait = rot == 90 or rot == -90 or rot == 270 or rot == -270;
-    const hover_vf: []const u8 = if (is_portrait) "scale=-2:'min(640,ih)'" else "scale='min(640,iw)':-2";
-
-    const hover_res = std.process.run(job.allocator, io, .{
-        .argv = &[_][]const u8{
-            "ffmpeg", "-y", "-i", orig_path,
-            "-t", "3",
-            "-an", "-c:v", "libsvtav1", "-pix_fmt", "yuv420p10le", "-preset", "12", "-crf", "35",
-            "-vf", hover_vf,
-            "-movflags", "+faststart", hover_path
-        },
-    }) catch |err| {
-        std.debug.print("Failed to run ffmpeg for hover preview: {}\n", .{err});
-        return error.FfmpegFailed;
-    };
-    defer {
-        job.allocator.free(hover_res.stdout);
-        job.allocator.free(hover_res.stderr);
-    }
-    if (hover_res.term != .exited or hover_res.term.exited != 0) {
-        std.debug.print("ffmpeg hover preview failed for {s}: {s}\n", .{job.uuid, hover_res.stderr});
+    // 3. Optional single-pass ffmpeg: generate 3s silent hover preview + static JPEG thumbnail in one decode pass.
+    //    When ffmpeg is not installed, skip gracefully — the UI streams the original via HTTP Range fallback.
+    if (video_meta.isFfmpegAvailable()) {
+        generateVideoDerivatives(job, io, orig_path, rot);
+    } else {
+        std.debug.print("Skipping ffmpeg preview/thumbnail for {s}.{s} (ffmpeg not available; using browser fallback)\n", .{ job.uuid, job.extension });
     }
 
-    // 4. Extract and scale static poster thumbnail directly via ffmpeg (no temp file)
-    const target_dir = std.fmt.allocPrint(job.allocator, "{s}/{s}/{s}/{s}", .{ queue.global_config.?.thumbnails_dir, job.username, job.year, job.month }) catch |err| {
-        std.debug.print("Failed to format thumbnails directory: {}\n", .{err});
-        return error.FormattingFailed;
-    };
-    defer job.allocator.free(target_dir);
-
-    media.makeDirPathSync(job.allocator, target_dir) catch |err| {
-        std.debug.print("Failed to recursively create thumbnails path '{s}': {}\n", .{ target_dir, err });
-        return error.CreateDirFailed;
-    };
-
-    const output_path = std.fmt.allocPrint(job.allocator, "{s}/{s}.jpg", .{ target_dir, job.uuid }) catch |err| {
-        std.debug.print("Failed to format output path: {}\n", .{err});
-        return error.FormattingFailed;
-    };
-    defer job.allocator.free(output_path);
-
-    const thumb_size = queue.global_config.?.thumbnail_max_size;
-    const thumb_vf = std.fmt.allocPrint(
-        job.allocator,
-        "scale='min({d},iw)':'min({d},ih)':force_original_aspect_ratio=decrease",
-        .{ thumb_size, thumb_size },
-    ) catch |err| {
-        std.debug.print("Failed to format thumbnail scale filter: {}\n", .{err});
-        return error.FormattingFailed;
-    };
-    defer job.allocator.free(thumb_vf);
-
-    // Map JPEG quality (1..100) roughly to ffmpeg mjpeg qscale (2..10, lower is higher quality).
-    const qscale_str: []const u8 = if (job.quality >= 90) "2" else if (job.quality >= 80) "3" else if (job.quality >= 70) "5" else "7";
-
-    const frame_res = std.process.run(job.allocator, io, .{
-        .argv = &[_][]const u8{
-            // No -noautorotate: ffmpeg auto-rotates based on display matrix metadata.
-            // This ensures the extracted thumbnail is correctly oriented (portrait for portrait videos).
-            "ffmpeg", "-y", "-i", orig_path,
-            "-vframes", "1",
-            "-vf", thumb_vf,
-            "-q:v", qscale_str,
-            output_path,
-        },
-    }) catch |err| {
-        std.debug.print("Failed to run ffmpeg thumbnail generation: {}\n", .{err});
-        return error.FfmpegFailed;
-    };
-    defer {
-        job.allocator.free(frame_res.stdout);
-        job.allocator.free(frame_res.stderr);
-    }
-
-    if (frame_res.term != .exited or frame_res.term.exited != 0) {
-        std.debug.print("ffmpeg thumbnail generation failed for {s}: {s}\n", .{ job.uuid, frame_res.stderr });
-        return error.FfmpegFrameFailed;
-    }
-    std.debug.print("Thumbnail generated: {s}\n", .{output_path});
-
-    // 6. Write video metadata records into SQLite
+    // 4. Write video metadata records into zembed DB
     const record = db.PhotoRecord{
         .uuid = job.uuid,
         .username = job.username,
@@ -311,21 +119,93 @@ pub fn processVideo(job: *queue.FileJob, orig_path_ptr: *[]u8) !void {
         return error.DbInsertFailed;
     };
 
-    // Extract and insert video metadata
-    const video_record = video_meta.extractVideoMetadata(job.allocator, io, orig_path, job.uuid) catch |err| {
-        std.debug.print("Failed to extract video metadata: {}\n", .{err});
-        return error.MetadataExtractionFailed;
-    };
-    defer {
-        @setEvalBranchQuota(10000);
-        inline for (comptime std.meta.fieldNames(db.VideoMetadataRecord)) |field_name| {
-            if (comptime !std.mem.eql(u8, field_name, "uuid")) {
-                if (@field(video_record, field_name)) |v| job.allocator.free(v);
-            }
-        }
-        job.allocator.free(video_record.uuid);
-    }
-    db.pushDbInsertVideoMetadata(job.username, video_record) catch |err| {
+    db.pushDbInsertVideoMetadata(job.username, probed.record) catch |err| {
         std.debug.print("Failed to queue video metadata insert: {}\n", .{err});
     };
+}
+
+fn generateVideoDerivatives(job: *queue.FileJob, io: std.Io, orig_path: []const u8, rot: i32) void {
+    const cfg = queue.global_config.?;
+
+    const hover_dir = std.fmt.allocPrint(job.allocator, "{s}/{s}/{s}/{s}", .{ cfg.hover_previews_dir, job.username, job.year, job.month }) catch return;
+    defer job.allocator.free(hover_dir);
+    media.makeDirPathSync(job.allocator, hover_dir) catch |err| {
+        std.debug.print("Failed to create hover folder '{s}': {}\n", .{ hover_dir, err });
+        return;
+    };
+
+    const thumb_dir = std.fmt.allocPrint(job.allocator, "{s}/{s}/{s}/{s}", .{ cfg.thumbnails_dir, job.username, job.year, job.month }) catch return;
+    defer job.allocator.free(thumb_dir);
+    media.makeDirPathSync(job.allocator, thumb_dir) catch |err| {
+        std.debug.print("Failed to create thumbnails folder '{s}': {}\n", .{ thumb_dir, err });
+        return;
+    };
+
+    const hover_path = std.fmt.allocPrint(job.allocator, "{s}/{s}.mp4", .{ hover_dir, job.uuid }) catch return;
+    defer job.allocator.free(hover_path);
+
+    const thumb_path = std.fmt.allocPrint(job.allocator, "{s}/{s}.jpg", .{ thumb_dir, job.uuid }) catch return;
+    defer job.allocator.free(thumb_path);
+
+    const is_portrait = rot == 90 or rot == -90 or rot == 270 or rot == -270;
+    const hover_vf: []const u8 = if (is_portrait) "scale=-2:'min(640,ih)'" else "scale='min(640,iw)':-2";
+
+    const thumb_size = cfg.thumbnail_max_size;
+    const thumb_vf = std.fmt.allocPrint(
+        job.allocator,
+        "scale='min({d},iw)':'min({d},ih)':force_original_aspect_ratio=decrease",
+        .{ thumb_size, thumb_size },
+    ) catch return;
+    defer job.allocator.free(thumb_vf);
+
+    const qscale_str: []const u8 = if (job.quality >= 90) "2" else if (job.quality >= 80) "3" else if (job.quality >= 70) "5" else "7";
+
+    std.debug.print("Generating hover preview + thumbnail in single ffmpeg pass for: {s}.{s} (rot={d})\n", .{ job.uuid, job.extension, rot });
+
+    // Primary single-pass: AV1 hover preview + scaled JPEG poster thumbnail in one decode pass
+    const primary_ok = runFfmpegDualPass(job.allocator, io, &[_][]const u8{
+        "ffmpeg", "-y", "-i", orig_path,
+        // Output 1: 3s silent looping AV1 hover preview
+        "-t", "3", "-an",
+        "-c:v", "libsvtav1", "-pix_fmt", "yuv420p10le", "-preset", "12", "-crf", "35",
+        "-vf", hover_vf, "-movflags", "+faststart", hover_path,
+        // Output 2: static JPEG poster thumbnail
+        "-vframes", "1", "-an",
+        "-vf", thumb_vf, "-q:v", qscale_str, thumb_path,
+    }, job.uuid, "AV1");
+
+    if (primary_ok) {
+        std.debug.print("Generated hover preview + thumbnail: {s}, {s}\n", .{ hover_path, thumb_path });
+        return;
+    }
+
+    // Fallback single-pass: H.264 hover preview + thumbnail (for ffmpeg builds without libsvtav1)
+    const h264_ok = runFfmpegDualPass(job.allocator, io, &[_][]const u8{
+        "ffmpeg", "-y", "-i", orig_path,
+        "-t", "3", "-an",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "28",
+        "-vf", hover_vf, "-movflags", "+faststart", hover_path,
+        "-vframes", "1", "-an",
+        "-vf", thumb_vf, "-q:v", qscale_str, thumb_path,
+    }, job.uuid, "H.264");
+
+    if (h264_ok) {
+        std.debug.print("Generated H.264 hover preview + thumbnail: {s}, {s}\n", .{ hover_path, thumb_path });
+    }
+}
+
+fn runFfmpegDualPass(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, uuid: []const u8, label: []const u8) bool {
+    const res = std.process.run(allocator, io, .{ .argv = argv }) catch |err| {
+        std.debug.print("Failed to run ffmpeg ({s}) for {s}: {}\n", .{ label, uuid, err });
+        return false;
+    };
+    defer {
+        allocator.free(res.stdout);
+        allocator.free(res.stderr);
+    }
+    if (res.term != .exited or res.term.exited != 0) {
+        std.debug.print("ffmpeg ({s}) failed for {s}: {s}\n", .{ label, uuid, res.stderr });
+        return false;
+    }
+    return true;
 }

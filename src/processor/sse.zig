@@ -1,7 +1,6 @@
 const std = @import("std");
 const logger = @import("../logger.zig");
 const db = @import("../db.zig");
-const exif = @import("../exif.zig");
 const config_mod = @import("../config.zig");
 
 const queue = @import("queue.zig");

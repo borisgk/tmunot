@@ -100,12 +100,13 @@ pub fn serveStaticFile(allocator: std.mem.Allocator, req: *std.http.Server.Reque
                          std.mem.eql(u8, loc.?.extension, "webm") or
                          std.mem.eql(u8, loc.?.extension, "avi");
 
+        const is_hover = std.mem.eql(u8, type_segment, "hover_previews");
         const type_folder = if (std.mem.eql(u8, type_segment, "previews") and is_video)
             @as([]const u8, "originals")
         else
             type_segment;
 
-        const file_ext = if (std.mem.eql(u8, type_segment, "hover_previews"))
+        const file_ext = if (is_hover)
             @as([]const u8, "mp4")
         else if (std.mem.eql(u8, type_segment, "thumbnails") and is_video)
             @as([]const u8, "jpg")
@@ -126,7 +127,25 @@ pub fn serveStaticFile(allocator: std.mem.Allocator, req: *std.http.Server.Reque
             file_ext,
         });
 
-        var file = std.Io.Dir.cwd().openFile(io, full_path, .{}) catch {
+        var served_original_fallback = false;
+        var file = std.Io.Dir.cwd().openFile(io, full_path, .{}) catch |open_err| blk: {
+            // Optional-ffmpeg fallback: if a pre-transcoded hover preview doesn't exist,
+            // transparently serve the original video (with Range support) instead of 404.
+            if (is_hover and is_video and open_err == error.FileNotFound) {
+                const orig_fallback = try std.fmt.allocPrint(alloc, "{s}/{s}/{s}/{s}/{s}.{s}", .{
+                    config.originals_dir,
+                    loc.?.username,
+                    loc.?.year,
+                    loc.?.month,
+                    uuid,
+                    loc.?.extension,
+                });
+                served_original_fallback = true;
+                break :blk std.Io.Dir.cwd().openFile(io, orig_fallback, .{}) catch {
+                    try req.respond("Not Found", .{ .status = .not_found });
+                    return true;
+                };
+            }
             try req.respond("Not Found", .{ .status = .not_found });
             return true;
         };
@@ -138,9 +157,9 @@ pub fn serveStaticFile(allocator: std.mem.Allocator, req: *std.http.Server.Reque
         };
 
         const is_png = std.mem.eql(u8, loc.?.extension, "png");
-        const mime_type = if (std.mem.eql(u8, type_segment, "hover_previews"))
+        const mime_type = if (is_hover and !served_original_fallback)
             @as([]const u8, "video/mp4")
-        else if (std.mem.eql(u8, type_segment, "previews") and is_video) blk: {
+        else if ((std.mem.eql(u8, type_segment, "previews") or served_original_fallback) and is_video) blk: {
             if (std.mem.eql(u8, loc.?.extension, "mov")) break :blk @as([]const u8, "video/quicktime");
             if (std.mem.eql(u8, loc.?.extension, "webm")) break :blk @as([]const u8, "video/webm");
             if (std.mem.eql(u8, loc.?.extension, "avi")) break :blk @as([]const u8, "video/x-msvideo");

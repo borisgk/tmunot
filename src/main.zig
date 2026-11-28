@@ -5,6 +5,7 @@ const processor = @import("processor.zig");
 const server = @import("server.zig");
 const auth = @import("auth.zig");
 const db = @import("db.zig");
+const video_meta = @import("video_meta.zig");
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -180,6 +181,9 @@ pub fn main(init: std.process.Init) !void {
         config.thumbnail_max_size,
     });
 
+    // Detect optional video tools (ffmpeg/ffprobe) once at startup
+    video_meta.detectTools(allocator, io);
+
     // 4. Initialize DB
     try db.init(allocator, io, config.db_dir);
     defer db.deinit();
@@ -255,5 +259,7 @@ test {
     _ = config_mod;
     _ = server;
     _ = db;
+    _ = video_meta;
+    _ = @import("exif.zig");
     _ = @import("imaging/imaging_test.zig");
 }

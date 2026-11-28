@@ -117,21 +117,13 @@ fn processPhotoMetadata(io: std.Io, allocator: std.mem.Allocator, username: []co
         };
         defer allocator.free(file_buf);
 
-        const full_exif_record = try exif.extractFullExifFromBuffer(allocator, file_buf, photo.uuid);
+        var exif_both = try exif.extractBothFromBuffer(allocator, file_buf, photo.uuid);
         defer {
-            @setEvalBranchQuota(10000);
-            inline for (comptime std.meta.fieldNames(db.PhotoExifRecord)) |field_name| {
-                if (comptime std.mem.eql(u8, field_name, "uuid")) {
-                    allocator.free(full_exif_record.uuid);
-                } else {
-                    if (@field(full_exif_record, field_name)) |v| allocator.free(v);
-                }
-            }
+            if (exif_both.metadata.shooting_date) |sd| allocator.free(sd);
+            exif.freeRecord(allocator, &exif_both.record);
         }
-        try db.pushDbInsertPhotoExif(username, full_exif_record);
-
-        const metadata = try exif.extractExifFromBuffer(allocator, file_buf);
-        defer if (metadata.shooting_date) |sd| allocator.free(sd);
+        try db.pushDbInsertPhotoExif(username, exif_both.record);
+        const metadata = exif_both.metadata;
 
         var updated_photo = photo;
         var changed = false;

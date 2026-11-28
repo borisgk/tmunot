@@ -9,7 +9,7 @@ The frontend assets (HTML, minified CSS/JS, and fonts) are compiled directly int
 ## Features
 
 - ⚡ **High-Performance Pure-Zig Image Engine**: Native Zig JPEG DCT shrink-on-load (`1/2`, `1/4`, `1/8`) decoder, SIMD resizer, fast JPEG encoder, and pure-Zig PNG/GIF codecs — zero `libvips`/`glib` dependencies.
-- 🎬 **Video Hosting & Previews**: Probes and processes uploaded video clips. Generates a 3-second silent AV1-encoded looping preview (transcoded with `ffmpeg`) that plays on hover, plus a static poster thumbnail.
+- 🎬 **Video Hosting & Previews**: Probes uploaded videos (`ffprobe`, with pure-Zig MP4/MOV header fallback) and generates a 3-second silent looping hover preview plus poster thumbnail in a single `ffmpeg` pass — or streams the original via HTTP Range fallback when `ffmpeg` is not installed.
 - 📁 **Chronological Album Management**:
   - Create, view, and manage albums.
   - Add or delete photos from albums individually or in bulk.
@@ -26,15 +26,12 @@ The frontend assets (HTML, minified CSS/JS, and fonts) are compiled directly int
 ## System Requirements
 
 ### Build-Time Dependencies
-To build the project, the system must have:
-* **Zig Compiler**: `0.17.1` or newer.
-* **Development Packages** (Debian/Ubuntu or Homebrew on macOS):
-  * `libexif` (`libexif-dev`)
+To build the project, the system only needs:
+* **Zig Compiler**: `0.17.1` or newer (zero external C libraries required — pure-Zig imaging, Exif 3.0, and `zembed` storage).
 
 ### Runtime Dependencies
-At runtime, the binary requires the following system dependencies:
-* **Libraries**: `libexif`.
-* **CLI Tools**: `ffmpeg` and `ffprobe` (must be available in your system `$PATH`).
+* **Libraries**: None! (Supports fully static Linux binaries via `zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe -Dcpu=baseline`).
+* **Optional CLI Tools**: `ffmpeg` and `ffprobe` in `$PATH` (recommended for lightweight 640px video hover previews and JPEG poster thumbnails; if absent, `tmunot` falls back to pure-Zig MP4/MOV header parsing and browser Range streaming).
 
 ---
 
