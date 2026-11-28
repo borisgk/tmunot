@@ -35,7 +35,7 @@ pub fn makeDirPathSync(allocator: std.mem.Allocator, target_dir: []const u8) !vo
 }
 
 pub fn processJob(job: *queue.FileJob) void {
-    const t_start = util.getThreadCpuMillis();
+    const t_cpu_start = util.getThreadCpuMillis();
     var is_error = true;
     defer {
         queue.removeJob(job.uuid);
@@ -78,13 +78,13 @@ pub fn processJob(job: *queue.FileJob) void {
         };
         is_error = false;
     } else {
-        processor_image.processImage(job, &orig_path, t_start) catch |err| {
+        processor_image.processImage(job, &orig_path, job.t_start) catch |err| {
             std.debug.print("Image processing failed: {}\n", .{err});
             return;
         };
         is_error = false;
     }
 
-    const elapsed_ms = util.getThreadCpuMillis() - t_start;
+    const elapsed_ms = util.getThreadCpuMillis() - t_cpu_start;
     std.debug.print("Finished background processing '{s}.{s}' in {d:.2} CPU ms\n", .{ job.uuid, job.extension, elapsed_ms });
 }

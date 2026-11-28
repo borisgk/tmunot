@@ -24,10 +24,12 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
             zig_target: aarch64-linux-musl
+            zig_cpu: baseline
             file_grep: ARM aarch64
           - arch: x86_64
             runner: ubuntu-latest
             zig_target: x86_64-linux-musl
+            zig_cpu: x86_64_v2
             file_grep: x86-64
     runs-on: ${{ matrix.runner }}
     outputs:
@@ -47,7 +49,7 @@ jobs:
         run: zig build test --summary all
 
       - name: Build static ${{ matrix.arch }} release binary
-        run: zig build -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe -Dcpu=baseline
+        run: zig build -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe -Dcpu=${{ matrix.zig_cpu }}
 
       - name: Verify binary & resolve version
         id: verify
