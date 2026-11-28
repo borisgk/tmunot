@@ -50,11 +50,9 @@ jobs:
       - name: Package release archive
         run: |
           set -euo pipefail
-          VERSION="${{ steps.verify.outputs.version }}"
           mkdir -p dist
           tar -C zig-out/bin -czf "dist/tmunot-linux-arm64.tar.gz" tmunot
-          cp "dist/tmunot-linux-arm64.tar.gz" "dist/tmunot-${VERSION}-linux-arm64.tar.gz"
-          (cd dist && sha256sum tmunot-linux-arm64.tar.gz "tmunot-${VERSION}-linux-arm64.tar.gz" > SHA256SUMS.txt)
+          (cd dist && sha256sum tmunot-linux-arm64.tar.gz > SHA256SUMS.txt)
           ls -lh dist/
           cat dist/SHA256SUMS.txt
 
