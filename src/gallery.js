@@ -10,6 +10,7 @@
     const changeDateModal = document.getElementById('change-date-modal');
     const createAlbumModal = document.getElementById('create-album-modal');
     const filterYear = document.getElementById('filter-year');
+    const scrubberEl = document.getElementById('timeline-scrubber');
 
     const supportsPopover = 'popover' in HTMLElement.prototype;
 
@@ -49,11 +50,467 @@
 
     document.getElementById('clear-selection-btn')?.addEventListener('click', clearSelection);
 
-    // --- Card Overflow Popover Menu ---
+    // --- Spatial-Time Slab Manager (Bi-Directional Hydration + LRU Dehydration) ---
+    const MAX_HYDRATED_SLABS = 8;
+    const MAX_CACHED_SLABS = 250;
+    const FLING_DEBOUNCE_MS = 60;
+
+    const slabCache = new Map();
+    const inFlightControllers = new Map();
+    const inFlightPromises = new Map();
+    const pendingTimers = new Map();
+    const hydratedSlabs = new Set();
+
+    let slabObserver = null;
+    let yearObserver = null;
     let activeMenuUuid = null;
     let activeMenuCard = null;
     let activePhotoUuid = null;
+    let activeLightboxCard = null;
 
+    function touchSlabCache(key, html) {
+        if (!key) return;
+        if (slabCache.has(key)) slabCache.delete(key);
+        slabCache.set(key, html);
+        while (slabCache.size > MAX_CACHED_SLABS) {
+            const oldestKey = slabCache.keys().next().value;
+            slabCache.delete(oldestKey);
+        }
+    }
+
+    function slabIsProtected(slab) {
+        if (!slab) return false;
+        if (activeMenuCard && slab.contains(activeMenuCard)) return true;
+        if (lightbox?.open && activeLightboxCard && slab.contains(activeLightboxCard)) return true;
+        if (selected.size > 0 && slab.querySelector('.card.selected')) return true;
+        return false;
+    }
+
+    function restoreSelectedInSlab(slab) {
+        if (selected.size === 0) return;
+        slab.querySelectorAll('.card').forEach((card) => {
+            if (selected.has(card.dataset.uuid)) {
+                card.classList.add('selected');
+            }
+        });
+    }
+
+    function getSlabBounds(slab) {
+        if (!slab.classList.contains('hydrated')) {
+            return slab.getBoundingClientRect();
+        }
+        // Hydrated slabs use display:contents so they dissolve seamlessly into .year-gallery;
+        // measure bounds from their first and last child cards.
+        const first = slab.firstElementChild;
+        const last = slab.lastElementChild;
+        if (!first || !last) return { top: 0, bottom: 0, height: 0 };
+        const fr = first.getBoundingClientRect();
+        const lr = last.getBoundingClientRect();
+        return { top: fr.top, bottom: lr.bottom, height: Math.max(0, lr.bottom - fr.top) };
+    }
+
+    function findVisibleAnchorCard(excludeSlab) {
+        if (!grid) return null;
+        const vh = window.innerHeight || 900;
+        for (const slab of hydratedSlabs) {
+            if (slab === excludeSlab || !slab.isConnected) continue;
+            const bounds = getSlabBounds(slab);
+            if (bounds.bottom <= 0 || bounds.top >= vh) continue;
+            for (const card of slab.children) {
+                const r = card.getBoundingClientRect();
+                if (r.bottom > 64 && r.top < vh) return card;
+            }
+        }
+        return null;
+    }
+
+    function withScrollAnchorCompensation(slab, mutateFn) {
+        const bounds = getSlabBounds(slab);
+        const anchor = bounds.bottom < 0 ? findVisibleAnchorCard(slab) : null;
+        const topBefore = anchor ? anchor.getBoundingClientRect().top : 0;
+
+        mutateFn();
+
+        if (anchor && anchor.isConnected) {
+            const delta = anchor.getBoundingClientRect().top - topBefore;
+            if (Math.abs(delta) >= 1) {
+                window.scrollBy(0, delta);
+            }
+        }
+    }
+
+    function applySlabHtml(slab, html) {
+        withScrollAnchorCompensation(slab, () => {
+            slab.innerHTML = html;
+            slab.classList.remove('loading');
+            slab.classList.add('hydrated');
+            slab.style.removeProperty('min-height');
+            restoreSelectedInSlab(slab);
+            hydratedSlabs.add(slab);
+        });
+        pruneHydratedSlabs();
+    }
+
+    function dehydrateSlab(slab) {
+        if (!slab || !slab.classList.contains('hydrated') || slabIsProtected(slab)) return false;
+        const key = slab.dataset.slab;
+        if (key) {
+            touchSlabCache(key, slab.innerHTML);
+        }
+        const h = Math.round(getSlabBounds(slab).height);
+        withScrollAnchorCompensation(slab, () => {
+            if (h > 0) {
+                slab.style.minHeight = `${h}px`;
+            }
+            slab.replaceChildren();
+            slab.classList.remove('hydrated', 'loading');
+            hydratedSlabs.delete(slab);
+        });
+        if (slabObserver) {
+            slabObserver.unobserve(slab);
+            slabObserver.observe(slab);
+        }
+        return true;
+    }
+
+    function pruneHydratedSlabs() {
+        if (hydratedSlabs.size <= MAX_HYDRATED_SLABS) return;
+        const vh = window.innerHeight || 900;
+        const centerY = vh * 0.5;
+
+        const candidates = [];
+        for (const slab of hydratedSlabs) {
+            if (!slab.isConnected) {
+                hydratedSlabs.delete(slab);
+                continue;
+            }
+            if (slabIsProtected(slab)) continue;
+            const rect = getSlabBounds(slab);
+            // Never dehydrate anything close to the viewport
+            if (rect.bottom > -1500 && rect.top < vh + 1500) continue;
+            const dist = Math.abs((rect.top + rect.height * 0.5) - centerY);
+            candidates.push({ slab, dist });
+        }
+
+        candidates.sort((a, b) => b.dist - a.dist);
+        for (const { slab } of candidates) {
+            if (hydratedSlabs.size <= MAX_HYDRATED_SLABS) break;
+            dehydrateSlab(slab);
+        }
+    }
+
+    function buildSlabUrl(slab) {
+        const params = new URLSearchParams();
+        if (slab.dataset.start) params.set('start', slab.dataset.start);
+        if (slab.dataset.offset) params.set('offset', slab.dataset.offset);
+        if (slab.dataset.count) params.set('limit', slab.dataset.count);
+        if (slab.dataset.year) params.set('year', slab.dataset.year);
+        if (grid?.dataset.album) params.set('album', grid.dataset.album);
+        return `/api/gallery/slab?${params.toString()}`;
+    }
+
+    function hydrateSlab(slab, { priority = false } = {}) {
+        if (!slab || !slab.isConnected) return Promise.resolve();
+        if (slab.classList.contains('hydrated')) return Promise.resolve();
+
+        const key = slab.dataset.slab;
+        if (key && slabCache.has(key)) {
+            const cached = slabCache.get(key);
+            touchSlabCache(key, cached);
+            applySlabHtml(slab, cached);
+            return Promise.resolve();
+        }
+
+        if (inFlightPromises.has(slab)) {
+            return inFlightPromises.get(slab);
+        }
+
+        const pendingTimer = pendingTimers.get(slab);
+        if (pendingTimer) {
+            clearTimeout(pendingTimer);
+            pendingTimers.delete(slab);
+        }
+
+        const controller = new AbortController();
+        inFlightControllers.set(slab, controller);
+        slab.classList.add('loading');
+
+        const promise = fetch(buildSlabUrl(slab), { signal: controller.signal })
+            .then((res) => {
+                if (!res.ok) throw new Error(`Slab HTTP ${res.status}`);
+                return res.text();
+            })
+            .then((html) => {
+                if (!slab.isConnected) return;
+                if (key) touchSlabCache(key, html);
+                applySlabHtml(slab, html);
+            })
+            .catch((err) => {
+                if (err?.name !== 'AbortError') {
+                    console.error('Failed to hydrate slab:', key, err);
+                }
+                slab.classList.remove('loading');
+            })
+            .finally(() => {
+                if (inFlightControllers.get(slab) === controller) {
+                    inFlightControllers.delete(slab);
+                }
+                if (inFlightPromises.get(slab) === promise) {
+                    inFlightPromises.delete(slab);
+                }
+            });
+
+        if (priority) {
+            // Mark controller so IntersectionObserver leave won't abort a lightbox-critical fetch
+            controller._priority = true;
+        }
+        inFlightPromises.set(slab, promise);
+        return promise;
+    }
+
+    function cancelSlabWork(slab) {
+        const timer = pendingTimers.get(slab);
+        if (timer) {
+            clearTimeout(timer);
+            pendingTimers.delete(slab);
+        }
+        const controller = inFlightControllers.get(slab);
+        if (controller && !controller._priority) {
+            controller.abort();
+            inFlightControllers.delete(slab);
+            inFlightPromises.delete(slab);
+            slab.classList.remove('loading');
+        }
+    }
+
+    function teardownSlabEngine() {
+        if (slabObserver) {
+            slabObserver.disconnect();
+            slabObserver = null;
+        }
+        if (yearObserver) {
+            yearObserver.disconnect();
+            yearObserver = null;
+        }
+        for (const timer of pendingTimers.values()) clearTimeout(timer);
+        pendingTimers.clear();
+        for (const controller of inFlightControllers.values()) controller.abort();
+        inFlightControllers.clear();
+        inFlightPromises.clear();
+        hydratedSlabs.clear();
+        slabCache.clear();
+    }
+
+    function updateGridWidthVar() {
+        if (!grid) return;
+        const w = Math.max(320, Math.round(grid.clientWidth));
+        const prev = grid.style.getPropertyValue('--grid-w');
+        if (prev === String(w)) return;
+        grid.style.setProperty('--grid-w', String(w));
+        // Release frozen pixel heights on dehydrated slabs so CSS recomputes for the new width
+        grid.querySelectorAll('.slab:not(.hydrated)').forEach((slab) => {
+            if (slab.style.minHeight) slab.style.removeProperty('min-height');
+        });
+    }
+
+    // --- Zero-API Time Warp Scrubber Rail ---
+    let scrubberTicks = [];
+    let scrubberPill = null;
+    let scrubberEntries = [];
+    let scrubberDragging = false;
+    let scrubberHideTimer = null;
+
+    function buildTimelineScrubber() {
+        if (!scrubberEl || !grid) return;
+        scrubberEl.replaceChildren();
+        scrubberTicks = [];
+        scrubberEntries = [];
+
+        const sections = Array.from(grid.querySelectorAll('.year-section'));
+        const slabs = Array.from(grid.querySelectorAll('.slab'));
+        if (slabs.length < 2 || sections.length === 0) {
+            scrubberEl.hidden = true;
+            return;
+        }
+
+        const totalPhotos = sections.reduce((sum, s) => sum + (parseInt(s.dataset.count || '0', 10) || 1), 0);
+        if (totalPhotos === 0) {
+            scrubberEl.hidden = true;
+            return;
+        }
+
+        // Build cumulative slab ranges for hover/drag month lookup
+        let running = 0;
+        for (const slab of slabs) {
+            const count = parseInt(slab.dataset.count || '0', 10) || 1;
+            scrubberEntries.push({
+                slab,
+                year: slab.dataset.year || '',
+                months: slab.dataset.months || '',
+                startFrac: running / totalPhotos,
+                endFrac: (running + count) / totalPhotos,
+            });
+            running += count;
+        }
+
+        const track = document.createElement('div');
+        track.className = 'timeline-track';
+
+        scrubberPill = document.createElement('div');
+        scrubberPill.className = 'timeline-pill';
+        scrubberPill.setAttribute('aria-hidden', 'true');
+        scrubberEl.append(scrubberPill, track);
+
+        let seen = 0;
+        let lastPct = -10;
+        for (const section of sections) {
+            const year = section.dataset.year || '';
+            const count = parseInt(section.dataset.count || '0', 10) || 1;
+            const pct = (seen / totalPhotos) * 100;
+            seen += count;
+
+            // Avoid overlapping year labels on dense timelines while keeping the first & last
+            if (pct - lastPct < 4.5 && section !== sections[sections.length - 1]) continue;
+            lastPct = pct;
+
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'timeline-tick';
+            btn.dataset.year = year;
+            btn.style.top = `${Math.min(96, pct)}%`;
+            btn.textContent = year;
+            btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                section.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            });
+            track.appendChild(btn);
+            scrubberTicks.push(btn);
+        }
+
+        scrubberEl.hidden = false;
+
+        // Track active year with IntersectionObserver (zero scroll layout reads)
+        yearObserver = new IntersectionObserver((entries) => {
+            for (const entry of entries) {
+                if (entry.isIntersecting) {
+                    const y = entry.target.dataset.year;
+                    scrubberTicks.forEach((t) => t.classList.toggle('active', t.dataset.year === y));
+                    break;
+                }
+            }
+        }, { rootMargin: '-15% 0px -75% 0px' });
+
+        sections.forEach((s) => yearObserver.observe(s));
+        if (scrubberTicks[0]) scrubberTicks[0].classList.add('active');
+    }
+
+    function updateScrubberAtClientY(clientY, doScroll) {
+        if (!scrubberEl || !scrubberPill || scrubberEntries.length === 0) return;
+        const rect = scrubberEl.getBoundingClientRect();
+        if (rect.height <= 0) return;
+        const frac = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+
+        const entry = scrubberEntries.find((e) => frac >= e.startFrac && frac <= e.endFrac)
+            || scrubberEntries[scrubberEntries.length - 1];
+        const label = entry.months ? `${entry.year} · ${entry.months}` : entry.year;
+
+        scrubberPill.textContent = label;
+        scrubberPill.style.top = `${frac * rect.height}px`;
+        scrubberPill.classList.add('visible');
+
+        if (doScroll) {
+            const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+            window.scrollTo({ top: Math.round(frac * maxScroll), behavior: 'instant' });
+        }
+    }
+
+    if (scrubberEl) {
+        scrubberEl.addEventListener('pointerdown', (e) => {
+            if (e.target.closest('.timeline-tick')) return;
+            scrubberDragging = true;
+            scrubberEl.setPointerCapture(e.pointerId);
+            updateScrubberAtClientY(e.clientY, true);
+        });
+        scrubberEl.addEventListener('pointermove', (e) => {
+            if (scrubberHideTimer) {
+                clearTimeout(scrubberHideTimer);
+                scrubberHideTimer = null;
+            }
+            updateScrubberAtClientY(e.clientY, scrubberDragging);
+        });
+        scrubberEl.addEventListener('pointerup', (e) => {
+            if (!scrubberDragging) return;
+            scrubberDragging = false;
+            try { scrubberEl.releasePointerCapture(e.pointerId); } catch {}
+            scrubberHideTimer = setTimeout(() => scrubberPill?.classList.remove('visible'), 600);
+        });
+        scrubberEl.addEventListener('pointerleave', () => {
+            if (!scrubberDragging) {
+                scrubberPill?.classList.remove('visible');
+            }
+        });
+    }
+
+    function initSlabEngine() {
+        if (!grid) return;
+        teardownSlabEngine();
+        updateGridWidthVar();
+
+        const slabs = Array.from(grid.querySelectorAll('.slab'));
+        for (const slab of slabs) {
+            if (slab.classList.contains('hydrated')) {
+                hydratedSlabs.add(slab);
+                if (slab.dataset.slab) {
+                    touchSlabCache(slab.dataset.slab, slab.innerHTML);
+                }
+            }
+        }
+
+        if (slabs.length > 0) {
+            slabObserver = new IntersectionObserver((entries) => {
+                const entering = [];
+                for (const entry of entries) {
+                    const slab = entry.target;
+                    if (entry.isIntersecting) {
+                        if (!slab.classList.contains('hydrated')) {
+                            entering.push(slab);
+                        }
+                    } else {
+                        cancelSlabWork(slab);
+                    }
+                }
+
+                if (entering.length === 0) return;
+
+                // Immediate hydration for cached slabs or normal scrolling; short debounce on rapid multi-slab flings
+                const isFling = entering.length > 2 || inFlightControllers.size >= 2;
+                for (const slab of entering) {
+                    const key = slab.dataset.slab;
+                    if ((key && slabCache.has(key)) || !isFling) {
+                        hydrateSlab(slab);
+                    } else {
+                        if (pendingTimers.has(slab)) clearTimeout(pendingTimers.get(slab));
+                        pendingTimers.set(slab, setTimeout(() => {
+                            pendingTimers.delete(slab);
+                            hydrateSlab(slab);
+                        }, FLING_DEBOUNCE_MS));
+                    }
+                }
+            }, { rootMargin: '1200px 0px' });
+
+            slabs.forEach((slab) => slabObserver.observe(slab));
+        }
+
+        buildTimelineScrubber();
+    }
+
+    if (grid) {
+        const ro = new ResizeObserver(updateGridWidthVar);
+        ro.observe(grid);
+        initSlabEngine();
+    }
+
+    // --- Card Overflow Popover Menu ---
     function clearMenuHighlight() {
         if (activeMenuCard) {
             activeMenuCard.classList.remove('menu-open');
@@ -94,7 +551,6 @@
             menu.classList.add('active');
         }
 
-        // Viewport-clamped positioning anchored to the clicked button
         const rect = anchorBtn.getBoundingClientRect();
         const menuWidth = menu.offsetWidth || 180;
         const menuHeight = menu.offsetHeight || 220;
@@ -193,9 +649,8 @@
         showToast('Download is not implemented yet');
     }
 
-    // --- Lightbox (<dialog>) ---
-    let lightboxCards = [];
-    let lightboxIndex = -1;
+    // --- Virtual-Aware Lightbox (<dialog>) ---
+    let lightboxStepSeq = 0;
 
     function renderLightboxItem(card) {
         if (!lightboxStage || !card) return;
@@ -203,6 +658,7 @@
         if (!preview) return;
         const isVideo = card.classList.contains('video-card');
 
+        activeLightboxCard = card;
         lightboxStage.replaceChildren();
         if (isVideo) {
             const video = document.createElement('video');
@@ -219,24 +675,82 @@
             img.alt = card.querySelector('p')?.textContent || 'Preview';
             lightboxStage.appendChild(img);
         }
+
+        prefetchAdjacentSlabs(card);
+    }
+
+    function prefetchAdjacentSlabs(card) {
+        if (!grid || !card) return;
+        const slab = card.closest('.slab');
+        if (!slab) return;
+        const cards = Array.from(slab.querySelectorAll('.card'));
+        const idx = cards.indexOf(card);
+        const slabs = Array.from(grid.querySelectorAll('.slab'));
+        const slabIdx = slabs.indexOf(slab);
+        if (slabIdx === -1 || slabs.length <= 1) return;
+
+        if (idx >= cards.length - 3) {
+            const nextSlab = slabs[(slabIdx + 1) % slabs.length];
+            if (nextSlab && !nextSlab.classList.contains('hydrated')) {
+                hydrateSlab(nextSlab, { priority: true });
+            }
+        }
+        if (idx <= 2) {
+            const prevSlab = slabs[(slabIdx - 1 + slabs.length) % slabs.length];
+            if (prevSlab && !prevSlab.classList.contains('hydrated')) {
+                hydrateSlab(prevSlab, { priority: true });
+            }
+        }
     }
 
     function openLightbox(card) {
-        if (!lightbox || !grid) return;
-        lightboxCards = Array.from(grid.querySelectorAll('.card'));
-        lightboxIndex = lightboxCards.indexOf(card);
-        if (lightboxIndex === -1) return;
-
+        if (!lightbox || !card) return;
         renderLightboxItem(card);
         if (!lightbox.open) {
             lightbox.showModal();
         }
     }
 
-    function stepLightbox(delta) {
-        if (!lightbox?.open || lightboxCards.length === 0) return;
-        lightboxIndex = (lightboxIndex + delta + lightboxCards.length) % lightboxCards.length;
-        renderLightboxItem(lightboxCards[lightboxIndex]);
+    async function stepLightbox(delta) {
+        if (!lightbox?.open || !activeLightboxCard || !grid) return;
+        const seq = ++lightboxStepSeq;
+
+        const currentSlab = activeLightboxCard.closest('.slab');
+        if (!currentSlab) {
+            const allCards = Array.from(grid.querySelectorAll('.card'));
+            const idx = allCards.indexOf(activeLightboxCard);
+            if (idx !== -1 && allCards.length > 0) {
+                renderLightboxItem(allCards[(idx + delta + allCards.length) % allCards.length]);
+            }
+            return;
+        }
+
+        const slabCards = Array.from(currentSlab.querySelectorAll('.card'));
+        const idx = slabCards.indexOf(activeLightboxCard);
+        const targetIdx = idx + delta;
+
+        if (targetIdx >= 0 && targetIdx < slabCards.length) {
+            renderLightboxItem(slabCards[targetIdx]);
+            return;
+        }
+
+        // Cross into the adjacent slab (hydrating on demand if needed)
+        const slabs = Array.from(grid.querySelectorAll('.slab'));
+        const slabIdx = slabs.indexOf(currentSlab);
+        if (slabIdx === -1 || slabs.length === 0) return;
+
+        for (let hop = 1; hop <= slabs.length; hop++) {
+            const nextSlabIdx = (slabIdx + delta * hop + slabs.length * hop) % slabs.length;
+            const nextSlab = slabs[nextSlabIdx];
+            await hydrateSlab(nextSlab, { priority: true });
+            if (seq !== lightboxStepSeq || !lightbox.open) return;
+
+            const nextCards = Array.from(nextSlab.querySelectorAll('.card'));
+            if (nextCards.length > 0) {
+                renderLightboxItem(delta > 0 ? nextCards[0] : nextCards[nextCards.length - 1]);
+                return;
+            }
+        }
     }
 
     if (lightbox) {
@@ -263,9 +777,10 @@
             }
         });
         lightbox.addEventListener('close', () => {
+            lightboxStepSeq++;
             if (lightboxStage) lightboxStage.replaceChildren();
-            lightboxCards = [];
-            lightboxIndex = -1;
+            activeLightboxCard = null;
+            pruneHydratedSlabs();
         });
     }
 
@@ -685,7 +1200,7 @@
         document.getElementById('create-album-form')?.reset();
     });
 
-    // --- In-Place Delete & Regenerate ---
+    // --- In-Place Slab-Aware Delete & Regenerate ---
     async function deletePhotosByUuids(uuids) {
         try {
             const body = `uuids=${encodeURIComponent(uuids.join(','))}`;
@@ -700,18 +1215,55 @@
                 return;
             }
 
+            let scrubberNeedsRebuild = false;
             if (grid) {
+                const touchedSlabs = new Set();
                 for (const uuid of uuids) {
                     const card = grid.querySelector(`[data-uuid="${CSS.escape(uuid)}"]`);
                     if (card) {
+                        const slab = card.closest('.slab');
                         const section = card.closest('.year-section');
+                        const cardRatio = parseFloat(card.dataset.ratio || '1.5');
                         card.remove();
-                        if (section && !section.querySelector('.card')) {
-                            section.remove();
+
+                        if (slab) {
+                            const prevRatio = parseFloat(slab.style.getPropertyValue('--ratio-sum') || '0');
+                            slab.style.setProperty('--ratio-sum', Math.max(0.5, prevRatio - cardRatio).toFixed(4));
+                            const prevCount = parseInt(slab.dataset.count || '1', 10);
+                            slab.dataset.count = String(Math.max(0, prevCount - 1));
+                            touchedSlabs.add(slab);
+                        }
+                        if (section) {
+                            const secCount = parseInt(section.dataset.count || '1', 10);
+                            section.dataset.count = String(Math.max(0, secCount - 1));
                         }
                     }
                     selected.delete(uuid);
                 }
+
+                for (const slab of touchedSlabs) {
+                    const remaining = slab.querySelectorAll('.card');
+                    const key = slab.dataset.slab;
+                    if (remaining.length === 0) {
+                        const section = slab.closest('.year-section');
+                        slabObserver?.unobserve(slab);
+                        hydratedSlabs.delete(slab);
+                        if (key) slabCache.delete(key);
+                        slab.remove();
+                        if (section && !section.querySelector('.slab')) {
+                            yearObserver?.unobserve(section);
+                            section.remove();
+                            scrubberNeedsRebuild = true;
+                        }
+                    } else {
+                        slab.dataset.start = remaining[0].dataset.uuid || slab.dataset.start;
+                        if (key) touchSlabCache(key, slab.innerHTML);
+                    }
+                }
+            }
+
+            if (scrubberNeedsRebuild) {
+                buildTimelineScrubber();
             }
             syncSelectionUI();
             showToast(uuids.length === 1 ? 'Photo deleted' : `Deleted ${uuids.length} photos`);
@@ -742,6 +1294,7 @@
             const data = await res.json();
             const ts = data.version || Date.now();
             if (grid) {
+                const touchedSlabs = new Set();
                 for (const uuid of uuids) {
                     const card = grid.querySelector(`[data-uuid="${CSS.escape(uuid)}"]`);
                     if (!card) continue;
@@ -757,6 +1310,11 @@
                         img.src = setVersionQuery(img.src, ts);
                         card.querySelector('.card-fallback-video')?.remove();
                     }
+                    const slab = card.closest('.slab');
+                    if (slab) touchedSlabs.add(slab);
+                }
+                for (const slab of touchedSlabs) {
+                    if (slab.dataset.slab) touchSlabCache(slab.dataset.slab, slab.innerHTML);
                 }
             }
             clearSelection();
@@ -770,7 +1328,7 @@
         }
     }
 
-    // --- Year Filter (Partial Grid Fetch + History API) ---
+    // --- Year Filter (Partial Slab Grid Fetch + History API) ---
     async function loadYearGrid(year, pushHistory) {
         if (!grid) return;
         const isAll = !year || year === 'all';
@@ -780,8 +1338,11 @@
         try {
             const res = await fetch(partialUrl);
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            teardownSlabEngine();
             grid.innerHTML = await res.text();
             clearSelection();
+            initSlabEngine();
+            window.scrollTo({ top: 0, behavior: 'instant' });
             if (pushHistory) {
                 window.history.pushState({ year: isAll ? 'all' : year }, '', displayUrl);
             }

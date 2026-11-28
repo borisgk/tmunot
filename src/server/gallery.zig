@@ -7,6 +7,7 @@ pub const serveStaticFile = static.serveStaticFile;
 
 // render.zig
 pub const generateGalleryHtml = render.generateGalleryHtml;
+pub const generateSlabHtml = render.generateSlabHtml;
 pub const generateAlbumsHtml = render.generateAlbumsHtml;
 pub const generateAlbumDetailHtml = render.generateAlbumDetailHtml;
 pub const generateLoginHtml = render.generateLoginHtml;

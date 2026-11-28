@@ -37,11 +37,15 @@ pub fn writeEscapedHtml(writer: anytype, input: []const u8) !void {
     }
 }
 
-pub fn renderMediaCard(writer: anytype, r: db.PhotoRecord, idx: usize) !void {
+pub fn cardRatio(r: db.PhotoRecord) f64 {
     const fw: f64 = if (r.width) |w| @floatFromInt(w) else 600.0;
     const fh: f64 = if (r.height) |h| @floatFromInt(h) else 400.0;
     const raw_ratio = fw / fh;
-    const ratio = if (raw_ratio > 0.1 and raw_ratio < 10.0) raw_ratio else 1.5;
+    return if (raw_ratio > 0.1 and raw_ratio < 10.0) raw_ratio else 1.5;
+}
+
+pub fn renderMediaCard(writer: anytype, r: db.PhotoRecord, idx: usize) !void {
+    const ratio = cardRatio(r);
 
     const loading_attr = if (idx < 12) "" else " loading=\"lazy\"";
     const priority_attr = if (idx < 4) " fetchpriority=\"high\"" else "";
@@ -60,7 +64,7 @@ pub fn renderMediaCard(writer: anytype, r: db.PhotoRecord, idx: usize) !void {
 
     if (is_video) {
         try writer.print(
-            \\        <div class="card video-card" data-uuid="{s}" data-preview="/previews/{s}.{s}{s}" data-hover="/hover_previews/{s}.mp4{s}" style="flex:{d:.4} 1 calc({d:.4} * var(--target-h));">
+            \\        <div class="card video-card" data-uuid="{s}" data-ratio="{d:.4}" data-preview="/previews/{s}.{s}{s}" data-hover="/hover_previews/{s}.mp4{s}" style="flex:{d:.4} 1 calc({d:.4} * var(--target-h));">
             \\            <button type="button" class="card-overflow-btn" aria-label="More options">
             \\                <svg viewBox="0 0 24 24"><path d="M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/></svg>
             \\            </button>
@@ -71,10 +75,10 @@ pub fn renderMediaCard(writer: anytype, r: db.PhotoRecord, idx: usize) !void {
             \\                <svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
             \\            </div>
             \\            <img src="/thumbnails/{s}.{s}{s}" decoding="async" alt="
-        , .{ r.uuid, r.uuid, r.extension, ver_q, r.uuid, ver_q, ratio, ratio, r.uuid, r.extension, ver_q });
+        , .{ r.uuid, ratio, r.uuid, r.extension, ver_q, r.uuid, ver_q, ratio, ratio, r.uuid, r.extension, ver_q });
     } else {
         try writer.print(
-            \\        <div class="card" data-uuid="{s}" data-preview="/previews/{s}.{s}{s}" style="flex:{d:.4} 1 calc({d:.4} * var(--target-h));">
+            \\        <div class="card" data-uuid="{s}" data-ratio="{d:.4}" data-preview="/previews/{s}.{s}{s}" style="flex:{d:.4} 1 calc({d:.4} * var(--target-h));">
             \\            <button type="button" class="card-overflow-btn" aria-label="More options">
             \\                <svg viewBox="0 0 24 24"><path d="M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/></svg>
             \\            </button>
@@ -82,7 +86,7 @@ pub fn renderMediaCard(writer: anytype, r: db.PhotoRecord, idx: usize) !void {
             \\                <svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41L9 16.17z"/></svg>
             \\            </button>
             \\            <img src="/thumbnails/{s}.{s}{s}" decoding="async" alt="
-        , .{ r.uuid, r.uuid, r.extension, ver_q, ratio, ratio, r.uuid, r.extension, ver_q });
+        , .{ r.uuid, ratio, r.uuid, r.extension, ver_q, ratio, ratio, r.uuid, r.extension, ver_q });
     }
 
     try writeEscapedHtml(writer, r.filename);
@@ -353,7 +357,7 @@ pub fn renderFilterSelect(writer: anytype, years: [][]const u8, active_year: ?[]
 }
 
 pub fn renderDynamicStyle(writer: anytype, thumbnail_height: i32) !void {
-    try writer.print("<style>:root {{ --target-h: {d}px; }}</style>\n", .{thumbnail_height});
+    try writer.print("<style>:root {{ --target-h: {d}px; --target-h-px: {d}; }}</style>\n", .{ thumbnail_height, thumbnail_height });
 }
 
 pub fn renderPreloadTag(writer: anytype, uuid: []const u8, ext: []const u8, version: i64) !void {
@@ -810,10 +814,14 @@ pub const album_detail_desc_start =
     \\            <p style="margin: 0; color: var(--md-sys-color-on-surface-variant); font-size: 1rem;">
 ;
 
-pub const album_detail_desc_end =
+pub const album_detail_desc_end_pre =
     \\</p>
     \\        </div>
-    \\        <div id="gallery-grid" style="display: flex; flex-direction: column; gap: 2rem;">
+    \\        <div id="gallery-grid" data-album="
+;
+
+pub const album_detail_desc_end_post =
+    \\" style="display: flex; flex-direction: column; gap: 2rem;">
     \\
 ;
 
@@ -898,6 +906,7 @@ pub const gallery_body_top =
 
 pub const gallery_header_end =
     \\        </div>
+    \\        <div class="scroll-progress" aria-hidden="true"></div>
     \\    </header>
     \\
 ;
@@ -911,6 +920,8 @@ pub const gallery_main_start =
 pub const gallery_lightbox =
     \\        </div>
     \\    </main>
+    \\
+    \\    <nav id="timeline-scrubber" class="timeline-scrubber" aria-label="Jump to year" hidden></nav>
     \\
     \\    <dialog id="lightbox" class="lightbox-dialog" closedby="any" aria-label="Media preview">
     \\        <div class="loader" aria-hidden="true"></div>

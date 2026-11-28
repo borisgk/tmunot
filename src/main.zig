@@ -263,4 +263,5 @@ test {
     _ = @import("exif.zig");
     _ = @import("imaging/imaging_test.zig");
     _ = @import("processor/regenerate.zig");
+    _ = @import("server/gallery/render.zig");
 }

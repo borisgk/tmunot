@@ -359,6 +359,40 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
         return;
     }
 
+    if (req.head.method == .GET and (std.mem.eql(u8, target, "/api/gallery/slab") or std.mem.startsWith(u8, target, "/api/gallery/slab?"))) {
+        if (!is_authenticated or username == null) {
+            try req.respond("Unauthorized", .{ .status = .unauthorized });
+            return;
+        }
+        const year_filter = try getQueryParam(req_alloc, target, "year");
+        const album_uuid = try getQueryParam(req_alloc, target, "album");
+        const start_uuid = try getQueryParam(req_alloc, target, "start");
+        const offset_str = try getQueryParam(req_alloc, target, "offset");
+        const limit_str = try getQueryParam(req_alloc, target, "limit");
+
+        const offset: usize = if (offset_str) |s| std.fmt.parseInt(usize, s, 10) catch 0 else 0;
+        const limit: usize = if (limit_str) |s| std.fmt.parseInt(usize, s, 10) catch 48 else 48;
+
+        const html = try server_gallery.generateSlabHtml(
+            req_alloc,
+            username.?,
+            year_filter,
+            album_uuid,
+            start_uuid,
+            offset,
+            limit,
+        );
+        defer std.heap.page_allocator.free(html);
+
+        try req.respond(html, .{
+            .extra_headers = &.{
+                .{ .name = "content-type", .value = "text/html" },
+                .{ .name = "cache-control", .value = "no-store, no-cache, must-revalidate" },
+            },
+        });
+        return;
+    }
+
     if (req.head.method == .GET and std.mem.eql(u8, target, "/api/albums")) {
         if (!is_authenticated or username == null) {
             try req.respond("Unauthorized", .{ .status = .unauthorized });

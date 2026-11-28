@@ -45,6 +45,8 @@
     --md-sys-motion-duration-medium: 300ms;
     
     --target-h: 220px;
+    --target-h-px: 220;
+    --grid-w: 1200;
 }
 
 * {
@@ -140,10 +142,40 @@ body {
     transform: scale(0.95);
 }
 
-/* Year Delimiter & Below-the-Fold Rendering Deferral */
-.year-section + .year-section {
-    content-visibility: auto;
-    contain-intrinsic-size: auto none auto 660px;
+/* Decorative Scroll-Driven Progress Hairline on Sticky Top App Bar */
+.scroll-progress {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -1px;
+    height: 2px;
+    background: var(--md-sys-color-primary);
+    transform-origin: 0 50%;
+    transform: scaleX(0);
+    pointer-events: none;
+    opacity: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    @supports (animation-timeline: scroll()) {
+        @keyframes gallery-scroll-progress {
+            from { transform: scaleX(0); }
+            to { transform: scaleX(1); }
+        }
+
+        .scroll-progress {
+            opacity: 1;
+            animation: gallery-scroll-progress auto linear;
+            animation-timeline: scroll(root block);
+        }
+    }
+}
+
+/* Year Sections & Spatial-Time Geometric Slabs */
+.year-section {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
 }
 
 .year-delimiter {
@@ -153,6 +185,133 @@ body {
     margin: 1rem 0 0.5rem 0;
     padding-bottom: 0.5rem;
     border-bottom: 1px solid var(--md-sys-color-outline-variant);
+}
+
+/* Hydrated slabs dissolve seamlessly into .year-gallery so rows never break between slabs */
+.slab.hydrated {
+    display: contents;
+}
+
+/* Pure CSS geometric height for unhydrated slabs (exact scrollbar & random-access teleportation) */
+.slab:not(.hydrated) {
+    flex: 0 0 100%;
+    width: 100%;
+    min-height: calc(max(1, var(--ratio-sum, 10) * var(--target-h-px, 220) / var(--grid-w, 1200) + 0.5) * (var(--target-h) + 0.25rem));
+    border-radius: var(--md-sys-shape-corner-small);
+    background: repeating-linear-gradient(
+        to bottom,
+        var(--md-sys-color-surface-container) 0,
+        var(--md-sys-color-surface-container) var(--target-h),
+        transparent var(--target-h),
+        transparent calc(var(--target-h) + 0.25rem)
+    );
+    opacity: 0.45;
+}
+
+.slab.loading:not(.hydrated) {
+    animation: slab-pulse 1.2s ease-in-out infinite alternate;
+}
+
+@keyframes slab-pulse {
+    from { opacity: 0.35; }
+    to { opacity: 0.72; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .slab.loading:not(.hydrated) {
+        animation: none;
+        opacity: 0.55;
+    }
+}
+
+/* Zero-API Time Warp Scrubber Rail */
+.timeline-scrubber {
+    position: fixed;
+    top: 84px;
+    right: 6px;
+    bottom: 96px;
+    width: 44px;
+    z-index: 800;
+    display: flex;
+    justify-content: flex-end;
+    align-items: stretch;
+    touch-action: none;
+    user-select: none;
+}
+
+.timeline-track {
+    position: relative;
+    width: 36px;
+    height: 100%;
+    cursor: ns-resize;
+}
+
+.timeline-track::before {
+    content: "";
+    position: absolute;
+    top: 6px;
+    bottom: 6px;
+    right: 6px;
+    width: 2px;
+    border-radius: 2px;
+    background: var(--md-sys-color-outline-variant);
+    opacity: 0.55;
+    transition: opacity 0.2s, background-color 0.2s;
+}
+
+.timeline-scrubber:hover .timeline-track::before {
+    opacity: 1;
+}
+
+.timeline-tick {
+    position: absolute;
+    right: 0;
+    transform: translateY(-50%);
+    background: var(--md-sys-color-surface);
+    color: var(--md-sys-color-on-surface-variant);
+    border: none;
+    border-radius: 9999px;
+    padding: 2px 6px;
+    font-size: 0.68rem;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    cursor: pointer;
+    opacity: 0.72;
+    transition: opacity 0.15s, background-color 0.15s, color 0.15s, transform 0.15s;
+}
+
+.timeline-tick:hover,
+.timeline-tick.active {
+    opacity: 1;
+    background: var(--md-sys-color-primary-container);
+    color: var(--md-sys-color-on-primary-container);
+}
+
+.timeline-pill {
+    position: absolute;
+    right: 48px;
+    transform: translateY(-50%);
+    background: var(--md-sys-color-inverse-surface, #313033);
+    color: var(--md-sys-color-inverse-on-surface, #f4eff4);
+    padding: 6px 12px;
+    border-radius: 9999px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    white-space: nowrap;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.15s;
+}
+
+.timeline-pill.visible {
+    opacity: 1;
+}
+
+@media (max-width: 768px) {
+    .timeline-scrubber {
+        display: none;
+    }
 }
 
 /* Justified gallery layout — automatic responsive rows at equal height */
