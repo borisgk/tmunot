@@ -6,6 +6,24 @@ const db = @import("db.zig");
 
 extern "c" fn time(t: ?*i64) i64;
 
+pub const jwt_ttl_seconds: i64 = 7 * 24 * 3600; // 7 days
+pub const jwt_refresh_threshold_seconds: i64 = 6 * 24 * 3600; // Refresh when < 6 days remain (at most once per 24h)
+
+pub const VerifiedJwt = struct {
+    username: []const u8,
+    exp: i64,
+    needs_refresh: bool,
+};
+
+pub fn formatAuthCookie(allocator: std.mem.Allocator, jwt: []const u8, secure_cookies: bool) ![]u8 {
+    const secure_attr: []const u8 = if (secure_cookies) "; Secure" else "";
+    return std.fmt.allocPrint(
+        allocator,
+        "token={s}; HttpOnly{s}; SameSite=Lax; Path=/; Max-Age={d}",
+        .{ jwt, secure_attr, jwt_ttl_seconds },
+    );
+}
+
 pub const User = struct {
     username: []const u8,
     password_hash: []const u8,
@@ -232,6 +250,10 @@ pub const AuthContext = struct {
     }
 
     pub fn generateJwt(self: *AuthContext, username: []const u8) ![]u8 {
+        return self.generateJwtWithTtl(username, jwt_ttl_seconds);
+    }
+
+    pub fn generateJwtWithTtl(self: *AuthContext, username: []const u8, ttl_seconds: i64) ![]u8 {
         // Use a local arena for all scratch buffers; only the final token is
         // returned and must be freed by the caller (using the caller's allocator).
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -239,7 +261,7 @@ pub const AuthContext = struct {
         const a = arena.allocator();
 
         const header = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}";
-        const exp = time(null) + 3600 * 24; // 24 hours
+        const exp = time(null) + ttl_seconds;
 
         const payload = try std.fmt.allocPrint(a, "{{\"sub\":\"{s}\",\"exp\":{d}}}", .{ username, exp });
 
@@ -262,41 +284,62 @@ pub const AuthContext = struct {
         return self.allocator.dupe(u8, try std.fmt.allocPrint(a, "{s}.{s}", .{ msg, sig_b64 }));
     }
 
-    pub fn verifyJwt(self: *AuthContext, token: []const u8) bool {
+    pub fn verifyAndParseJwt(self: *AuthContext, token: []const u8, allocator: std.mem.Allocator) ?VerifiedJwt {
         // Local arena for all scratch allocations — never touches the shared GPA.
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const a = arena.allocator();
 
         var parts = std.mem.splitScalar(u8, token, '.');
-        const header_b64 = parts.next() orelse return false;
-        const payload_b64 = parts.next() orelse return false;
-        const sig_b64 = parts.next() orelse return false;
-        if (parts.next() != null) return false;
+        const header_b64 = parts.next() orelse return null;
+        const payload_b64 = parts.next() orelse return null;
+        const sig_b64 = parts.next() orelse return null;
+        if (parts.next() != null) return null;
 
-        const msg = std.fmt.allocPrint(a, "{s}.{s}", .{ header_b64, payload_b64 }) catch return false;
+        const msg = std.fmt.allocPrint(a, "{s}.{s}", .{ header_b64, payload_b64 }) catch return null;
 
         var mac: [hmac.mac_length]u8 = undefined;
         hmac.create(&mac, msg, self.jwt_secret);
 
-        const expected_sig_b64 = a.alloc(u8, base64.Encoder.calcSize(mac.len)) catch return false;
-        _ = base64.Encoder.encode(expected_sig_b64, &mac);
+        const sig_len = comptime base64.Encoder.calcSize(hmac.mac_length);
+        if (sig_b64.len != sig_len) return null;
 
-        if (!std.mem.eql(u8, sig_b64, expected_sig_b64)) return false;
+        var expected_sig_b64: [sig_len]u8 = undefined;
+        _ = base64.Encoder.encode(&expected_sig_b64, &mac);
 
-        const payload = a.alloc(u8, base64.Decoder.calcSizeForSlice(payload_b64) catch return false) catch return false;
-        base64.Decoder.decode(payload, payload_b64) catch return false;
+        if (!std.crypto.timing_safe.eql([sig_len]u8, sig_b64[0..sig_len].*, expected_sig_b64)) return null;
 
-        const exp_idx = std.mem.indexOf(u8, payload, "\"exp\":") orelse return false;
+        const payload = a.alloc(u8, base64.Decoder.calcSizeForSlice(payload_b64) catch return null) catch return null;
+        base64.Decoder.decode(payload, payload_b64) catch return null;
+
+        const exp_idx = std.mem.indexOf(u8, payload, "\"exp\":") orelse return null;
         var end_idx = exp_idx + 6;
+        if (end_idx < payload.len and payload[end_idx] == '-') end_idx += 1;
         while (end_idx < payload.len and std.ascii.isDigit(payload[end_idx])) : (end_idx += 1) {}
 
         const exp_str = payload[exp_idx + 6 .. end_idx];
-        const exp = std.fmt.parseInt(i64, exp_str, 10) catch return false;
+        const exp = std.fmt.parseInt(i64, exp_str, 10) catch return null;
 
-        if (time(null) > exp) return false;
+        const now = time(null);
+        if (now > exp) return null;
 
-        return true;
+        // Parse username from payload: {"sub":"username","exp":123456}
+        const sub_idx = std.mem.indexOf(u8, payload, "\"sub\":\"") orelse return null;
+        const start = sub_idx + 7;
+        const end = std.mem.indexOfPos(u8, payload, start, "\"") orelse return null;
+
+        const username = allocator.dupe(u8, payload[start..end]) catch return null;
+        return VerifiedJwt{
+            .username = username,
+            .exp = exp,
+            .needs_refresh = (exp - now) < jwt_refresh_threshold_seconds,
+        };
+    }
+
+    pub fn verifyJwt(self: *AuthContext, token: []const u8) bool {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        return self.verifyAndParseJwt(token, arena.allocator()) != null;
     }
 
     pub fn generateCsrfToken(self: *AuthContext, allocator: std.mem.Allocator) ![]u8 {
@@ -308,27 +351,54 @@ pub const AuthContext = struct {
     }
 
     pub fn getUsernameFromJwt(self: *AuthContext, token: []const u8, allocator: std.mem.Allocator) ?[]const u8 {
-        if (!self.verifyJwt(token)) return null;
-
-        // Local arena for decoding scratch — result is duped into caller's allocator.
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-
-        var parts = std.mem.splitScalar(u8, token, '.');
-        _ = parts.next() orelse return null;
-        const payload_b64 = parts.next() orelse return null;
-
-        const payload_size = base64.Decoder.calcSizeForSlice(payload_b64) catch return null;
-        const payload = a.alloc(u8, payload_size) catch return null;
-
-        base64.Decoder.decode(payload, payload_b64) catch return null;
-
-        // Parse username from payload: {"sub":"username","exp":123456}
-        const sub_idx = std.mem.indexOf(u8, payload, "\"sub\":\"") orelse return null;
-        const start = sub_idx + 7;
-        const end = std.mem.indexOfPos(u8, payload, start, "\"") orelse return null;
-
-        return allocator.dupe(u8, payload[start..end]) catch null;
+        const verified = self.verifyAndParseJwt(token, allocator) orelse return null;
+        return verified.username;
     }
 };
+
+test "JWT sliding refresh threshold and verification" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var ctx = AuthContext{
+        .allocator = alloc,
+        .io = undefined,
+        .jwt_secret = "0123456789abcdef0123456789abcdef",
+    };
+
+    // 1. Fresh 7-day token should verify and not require refresh yet
+    const fresh = try ctx.generateJwt("alice");
+    defer alloc.free(fresh);
+    const v_fresh = ctx.verifyAndParseJwt(fresh, alloc) orelse return error.TestUnexpectedResult;
+    defer alloc.free(v_fresh.username);
+    try testing.expectEqualStrings("alice", v_fresh.username);
+    try testing.expect(!v_fresh.needs_refresh);
+
+    // 2. Token with < 6 days remaining (e.g. legacy 24h token or 12h left) should trigger sliding refresh
+    const aging = try ctx.generateJwtWithTtl("bob", 12 * 3600);
+    defer alloc.free(aging);
+    const v_aging = ctx.verifyAndParseJwt(aging, alloc) orelse return error.TestUnexpectedResult;
+    defer alloc.free(v_aging.username);
+    try testing.expectEqualStrings("bob", v_aging.username);
+    try testing.expect(v_aging.needs_refresh);
+
+    // 3. Expired token must be rejected
+    const expired = try ctx.generateJwtWithTtl("carol", -10);
+    defer alloc.free(expired);
+    try testing.expect(ctx.verifyAndParseJwt(expired, alloc) == null);
+
+    // 4. Tampered signature must be rejected
+    const tampered = try alloc.dupe(u8, fresh);
+    defer alloc.free(tampered);
+    tampered[tampered.len - 1] = if (tampered[tampered.len - 1] == 'A') 'B' else 'A';
+    try testing.expect(ctx.verifyAndParseJwt(tampered, alloc) == null);
+
+    // 5. Cookie formatting respects secure_cookies and includes Max-Age
+    const cookie_insecure = try formatAuthCookie(alloc, "tok123", false);
+    defer alloc.free(cookie_insecure);
+    try testing.expectEqualStrings("token=tok123; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800", cookie_insecure);
+
+    const cookie_secure = try formatAuthCookie(alloc, "tok123", true);
+    defer alloc.free(cookie_secure);
+    try testing.expectEqualStrings("token=tok123; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=604800", cookie_secure);
+}

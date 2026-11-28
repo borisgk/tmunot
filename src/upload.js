@@ -26,12 +26,12 @@
         return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
     }
 
-    function showError(msg) {
+    function showError(msg, persistent = false) {
         if (!errorEl) return;
         errorEl.textContent = msg;
         errorEl.hidden = !msg;
         if (errorTimer) clearTimeout(errorTimer);
-        if (msg) {
+        if (msg && !persistent) {
             errorTimer = setTimeout(() => {
                 errorEl.hidden = true;
                 errorEl.textContent = '';
@@ -112,8 +112,29 @@
         const maxConcurrent = 3;
         let nextIndex = 0;
         let activeUploads = 0;
+        const activeXhrs = new Set();
+        let aborted = false;
+
+        const abortBatch = (reasonMsg) => {
+            if (aborted) return;
+            aborted = true;
+            for (const activeXhr of Array.from(activeXhrs)) {
+                activeXhr.abort();
+            }
+            activeXhrs.clear();
+            for (const qItem of queuedItems) {
+                qItem.el.classList.remove('processing');
+                if (qItem.objectUrl) {
+                    URL.revokeObjectURL(qItem.objectUrl);
+                    qItem.objectUrl = null;
+                }
+            }
+            uploading = false;
+            showError(reasonMsg, true);
+        };
 
         const checkAllDone = () => {
+            if (aborted) return;
             if (activeUploads !== 0 || nextIndex < queuedItems.length) return;
             const errCount = queuedItems.filter((item) => item.error).length;
             if (errCount > 0) {
@@ -125,7 +146,7 @@
         };
 
         const uploadNext = () => {
-            if (nextIndex >= queuedItems.length) return;
+            if (aborted || nextIndex >= queuedItems.length) return;
             const item = queuedItems[nextIndex++];
             activeUploads++;
 
@@ -145,6 +166,7 @@
             }
 
             xhr.upload.addEventListener('progress', (e) => {
+                if (aborted) return;
                 if (e.lengthComputable && e.total > 0) {
                     const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
                     item.progressEl.style.width = `${pct}%`;
@@ -153,12 +175,14 @@
             });
 
             xhr.upload.addEventListener('load', () => {
+                if (aborted) return;
                 item.progressEl.style.width = '100%';
                 item.pctEl.textContent = '100%';
                 item.el.classList.add('processing');
             });
 
             const finish = (failed) => {
+                if (aborted) return;
                 activeUploads--;
                 if (item.objectUrl) {
                     URL.revokeObjectURL(item.objectUrl);
@@ -178,6 +202,19 @@
             };
 
             xhr.addEventListener('load', () => {
+                activeXhrs.delete(xhr);
+                if (aborted) return;
+                if (xhr.status === 401) {
+                    item.error = true;
+                    abortBatch('Session expired — please sign in again.');
+                    setTimeout(() => { window.location.href = '/'; }, 3000);
+                    return;
+                }
+                if (xhr.status === 403) {
+                    item.error = true;
+                    abortBatch('Upload rejected (CSRF/session error) — please reload and sign in again.');
+                    return;
+                }
                 if (xhr.status < 200 || xhr.status >= 300) {
                     finish(true);
                     return;
@@ -190,7 +227,17 @@
                 }
             });
 
-            xhr.addEventListener('error', () => finish(true));
+            xhr.addEventListener('error', () => {
+                activeXhrs.delete(xhr);
+                if (aborted) return;
+                finish(true);
+            });
+
+            xhr.addEventListener('abort', () => {
+                activeXhrs.delete(xhr);
+            });
+
+            activeXhrs.add(xhr);
             xhr.send(formData);
         };
 

@@ -269,6 +269,7 @@ fn printConfigError(path: []const u8, err: anyerror) void {
 }
 
 test {
+    _ = auth;
     _ = config_mod;
     _ = server;
     _ = db;

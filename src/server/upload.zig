@@ -43,6 +43,23 @@ pub fn getCurrentDateTime(allocator: std.mem.Allocator) !struct { year: []const 
     };
 }
 
+fn respondJson(req: *std.http.Server.Request, body: []const u8, refreshed_auth_cookie: ?[]const u8) !void {
+    if (refreshed_auth_cookie) |cookie| {
+        try req.respond(body, .{
+            .extra_headers = &.{
+                .{ .name = "content-type", .value = "application/json" },
+                .{ .name = "set-cookie", .value = cookie },
+            },
+        });
+    } else {
+        try req.respond(body, .{
+            .extra_headers = &.{
+                .{ .name = "content-type", .value = "application/json" },
+            },
+        });
+    }
+}
+
 pub fn handleUpload(
     req: *std.http.Server.Request,
     io: std.Io,
@@ -51,13 +68,16 @@ pub fn handleUpload(
     is_authenticated: bool,
     username: ?[]const u8,
     multipart_boundary: []const u8,
+    refreshed_auth_cookie: ?[]const u8,
 ) !void {
     if (!is_authenticated or username == null) {
+        std.debug.print("Rejected POST /upload: 401 Unauthorized (missing or expired session token)\n", .{});
         try req.respond("Unauthorized", .{ .status = .unauthorized });
         return;
     }
 
     if (multipart_boundary.len == 0) {
+        std.debug.print("Rejected POST /upload (user '{s}'): 400 Missing multipart boundary\n", .{username.?});
         try req.respond("Missing multipart boundary", .{ .status = .bad_request });
         return;
     }
@@ -68,7 +88,7 @@ pub fn handleUpload(
     var buf: [1024]u8 = undefined;
     var r = req.readerExpectNone(&buf);
     const body = r.allocRemaining(req_alloc, .limited(500 * 1024 * 1024)) catch |err| {
-        std.debug.print("Error reading body: {}\n", .{err});
+        std.debug.print("Rejected POST /upload (user '{s}'): 413 Request body too large or read error: {}\n", .{ user, err });
         try req.respond("Request body too large or error reading", .{ .status = .payload_too_large });
         return;
     };
@@ -76,6 +96,7 @@ pub fn handleUpload(
 
     // Parse boundary headers
     const header_end = std.mem.indexOf(u8, body, "\r\n\r\n") orelse {
+        std.debug.print("Rejected POST /upload (user '{s}'): 400 Invalid multipart body (missing header terminator)\n", .{user});
         try req.respond("Invalid multipart body", .{ .status = .bad_request });
         return;
     };
@@ -90,12 +111,14 @@ pub fn handleUpload(
     }
 
     if (filename.len == 0) {
+        std.debug.print("Rejected POST /upload (user '{s}'): 400 Missing filename in multipart\n", .{user});
         try req.respond("Missing filename in multipart", .{ .status = .bad_request });
         return;
     }
 
     const clean_filename = std.fs.path.basename(filename);
     if (clean_filename.len == 0 or std.mem.eql(u8, clean_filename, ".") or std.mem.eql(u8, clean_filename, "..")) {
+        std.debug.print("Rejected POST /upload (user '{s}'): 400 Invalid filename '{s}'\n", .{ user, filename });
         try req.respond("Invalid filename", .{ .status = .bad_request });
         return;
     }
@@ -105,6 +128,7 @@ pub fn handleUpload(
 
     const file_start = header_end + 4;
     const delimiter_idx = std.mem.indexOf(u8, body[file_start..], delimiter) orelse {
+        std.debug.print("Rejected POST /upload (user '{s}', file '{s}'): 400 Malformed multipart data (boundary delimiter not found)\n", .{ user, clean_filename });
         try req.respond("Malformed multipart data: boundary delimiter not found", .{ .status = .bad_request });
         return;
     };
@@ -113,6 +137,7 @@ pub fn handleUpload(
     // 2. Normalize and validate extension (.jpeg -> jpg, lowercase)
     const raw_ext = std.fs.path.extension(clean_filename);
     const ext_clean = storage.normalizeExtension(raw_ext) orelse {
+        std.debug.print("Rejected POST /upload (user '{s}', file '{s}'): 400 Invalid file extension '{s}'\n", .{ user, clean_filename, raw_ext });
         try req.respond("Invalid file extension", .{ .status = .bad_request });
         return;
     };
@@ -126,11 +151,7 @@ pub fn handleUpload(
             "{{\"status\":\"duplicate\",\"uuid\":\"{s}\",\"ext\":\"{s}\"}}",
             .{ existing.uuid, existing.extension },
         );
-        try req.respond(dup_resp, .{
-            .extra_headers = &.{
-                .{ .name = "content-type", .value = "application/json" },
-            },
-        });
+        try respondJson(req, dup_resp, refreshed_auth_cookie);
         return;
     }
 
@@ -223,9 +244,5 @@ pub fn handleUpload(
         "{{\"status\":\"success\",\"uuid\":\"{s}\",\"ext\":\"{s}\"}}",
         .{ uuid, ext_clean },
     );
-    try req.respond(response_body, .{
-        .extra_headers = &.{
-            .{ .name = "content-type", .value = "application/json" },
-        },
-    });
+    try respondJson(req, response_body, refreshed_auth_cookie);
 }

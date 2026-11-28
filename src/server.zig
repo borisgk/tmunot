@@ -165,6 +165,27 @@ fn handleConnection(stream: std.Io.net.Stream, io: std.Io, auth_ctx: *auth.AuthC
     }
 }
 
+fn respondWithCookies(
+    req: *std.http.Server.Request,
+    req_alloc: std.mem.Allocator,
+    body: []const u8,
+    base_headers: []const std.http.Header,
+    cookie_1: ?[]const u8,
+    cookie_2: ?[]const u8,
+) !void {
+    var headers = std.ArrayList(std.http.Header).empty;
+    try headers.appendSlice(req_alloc, base_headers);
+    if (cookie_1) |c| {
+        try headers.append(req_alloc, .{ .name = "set-cookie", .value = c });
+    }
+    if (cookie_2) |c| {
+        try headers.append(req_alloc, .{ .name = "set-cookie", .value = c });
+    }
+    try req.respond(body, .{
+        .extra_headers = headers.items,
+    });
+}
+
 fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.Stream, auth_ctx: *auth.AuthContext, config: config_mod.Config) !void {
     // Per-request arena: all ephemeral allocations live here and are freed together
     // at the end of the request, regardless of which code path is taken.
@@ -174,7 +195,8 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
 
     var is_authenticated = false;
     var username: ?[]const u8 = null;
-    // username is duped into req_arena via getUsernameFromJwt; arena frees it.
+    var refreshed_auth_cookie: ?[]const u8 = null;
+    // username is duped into req_arena via verifyAndParseJwt; arena frees it.
 
     var cookie_csrf: []const u8 = "";
     var header_csrf: []const u8 = "";
@@ -188,9 +210,18 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
                 const trimmed = std.mem.trim(u8, cookie, " ");
                 if (std.mem.startsWith(u8, trimmed, "token=")) {
                     const token = trimmed[6..];
-                    if (auth_ctx.verifyJwt(token)) {
+                    if (auth_ctx.verifyAndParseJwt(token, req_alloc)) |verified| {
                         is_authenticated = true;
-                        username = auth_ctx.getUsernameFromJwt(token, req_alloc);
+                        username = verified.username;
+                        if (verified.needs_refresh) {
+                            if (auth_ctx.generateJwt(verified.username)) |fresh_jwt| {
+                                defer auth_ctx.allocator.free(fresh_jwt);
+                                refreshed_auth_cookie = auth.formatAuthCookie(req_alloc, fresh_jwt, config.secure_cookies) catch null;
+                                if (refreshed_auth_cookie != null) {
+                                    std.debug.print("Refreshed session JWT for user '{s}'\n", .{verified.username});
+                                }
+                            } else |_| {}
+                        }
                     }
                 } else if (std.mem.startsWith(u8, trimmed, "csrf_token=")) {
                     cookie_csrf = trimmed[11..];
@@ -222,6 +253,12 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
     if (req.head.method == .POST or req.head.method == .PUT or req.head.method == .DELETE or req.head.method == .PATCH) {
         if (!std.mem.eql(u8, target, "/login")) {
             if (cookie_csrf.len == 0 or !std.mem.eql(u8, cookie_csrf, header_csrf)) {
+                std.debug.print("Rejected {s} {s}: 403 CSRF token mismatch (cookie_present={}, header_present={})\n", .{
+                    @tagName(req.head.method),
+                    target,
+                    cookie_csrf.len > 0,
+                    header_csrf.len > 0,
+                });
                 try req.respond("CSRF Token Verification Failed", .{ .status = .forbidden });
                 return;
             }
@@ -263,27 +300,20 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
                 grid_only,
             );
             defer std.heap.page_allocator.free(html);
-            
-            if (new_cookie) |cookie_header| {
-                try req.respond(html, .{
-                    .extra_headers = &.{
-                        .{ .name = "content-type", .value = "text/html" },
-                        .{ .name = "set-cookie", .value = cookie_header },
-                        .{ .name = "cache-control", .value = "no-store, no-cache, must-revalidate, proxy-revalidate" },
-                        .{ .name = "pragma", .value = "no-cache" },
-                        .{ .name = "expires", .value = "0" },
-                    },
-                });
-            } else {
-                try req.respond(html, .{
-                    .extra_headers = &.{
-                        .{ .name = "content-type", .value = "text/html" },
-                        .{ .name = "cache-control", .value = "no-store, no-cache, must-revalidate, proxy-revalidate" },
-                        .{ .name = "pragma", .value = "no-cache" },
-                        .{ .name = "expires", .value = "0" },
-                    },
-                });
-            }
+
+            try respondWithCookies(
+                req,
+                req_alloc,
+                html,
+                &.{
+                    .{ .name = "content-type", .value = "text/html" },
+                    .{ .name = "cache-control", .value = "no-store, no-cache, must-revalidate, proxy-revalidate" },
+                    .{ .name = "pragma", .value = "no-cache" },
+                    .{ .name = "expires", .value = "0" },
+                },
+                new_cookie,
+                refreshed_auth_cookie,
+            );
             return;
         }
 
@@ -316,14 +346,19 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
 
         const html = try server_gallery.generateAlbumsHtml(req_alloc, username orelse "admin");
         defer std.heap.page_allocator.free(html);
-        try req.respond(html, .{
-            .extra_headers = &.{
+        try respondWithCookies(
+            req,
+            req_alloc,
+            html,
+            &.{
                 .{ .name = "content-type", .value = "text/html" },
                 .{ .name = "cache-control", .value = "no-store, no-cache, must-revalidate, proxy-revalidate" },
                 .{ .name = "pragma", .value = "no-cache" },
                 .{ .name = "expires", .value = "0" },
             },
-        });
+            refreshed_auth_cookie,
+            null,
+        );
         return;
     }
 
@@ -343,14 +378,19 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
             const html_opt = try server_gallery.generateAlbumDetailHtml(req_alloc, username.?, album_uuid, config.gallery_thumbnail_height);
             if (html_opt) |html| {
                 defer std.heap.page_allocator.free(html);
-                try req.respond(html, .{
-                    .extra_headers = &.{
+                try respondWithCookies(
+                    req,
+                    req_alloc,
+                    html,
+                    &.{
                         .{ .name = "content-type", .value = "text/html" },
                         .{ .name = "cache-control", .value = "no-store, no-cache, must-revalidate, proxy-revalidate" },
                         .{ .name = "pragma", .value = "no-cache" },
                         .{ .name = "expires", .value = "0" },
                     },
-                });
+                    refreshed_auth_cookie,
+                    null,
+                );
                 return;
             }
         }
@@ -384,12 +424,17 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
         );
         defer std.heap.page_allocator.free(html);
 
-        try req.respond(html, .{
-            .extra_headers = &.{
+        try respondWithCookies(
+            req,
+            req_alloc,
+            html,
+            &.{
                 .{ .name = "content-type", .value = "text/html" },
                 .{ .name = "cache-control", .value = "no-store, no-cache, must-revalidate" },
             },
-        });
+            refreshed_auth_cookie,
+            null,
+        );
         return;
     }
 
@@ -501,12 +546,17 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
 
         const html = try server_gallery.generateUploadHtml(req_alloc);
         defer req_alloc.free(html);
-        try req.respond(html, .{
-            .extra_headers = &.{
+        try respondWithCookies(
+            req,
+            req_alloc,
+            html,
+            &.{
                 .{ .name = "content-type", .value = "text/html" },
                 .{ .name = "cache-control", .value = "no-cache, no-store, must-revalidate" },
             },
-        });
+            refreshed_auth_cookie,
+            null,
+        );
         return;
     }
 
@@ -537,7 +587,7 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
     }
 
     if (req.head.method == .POST and std.mem.eql(u8, target, "/upload")) {
-        try server_upload.handleUpload(req, io, req_alloc, config, is_authenticated, username, multipart_boundary);
+        try server_upload.handleUpload(req, io, req_alloc, config, is_authenticated, username, multipart_boundary, refreshed_auth_cookie);
         return;
     }
 
@@ -561,12 +611,17 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
 
         const html = try server_gallery.generateUsersHtml(req_alloc);
         defer req_alloc.free(html);
-        try req.respond(html, .{
-            .extra_headers = &.{
+        try respondWithCookies(
+            req,
+            req_alloc,
+            html,
+            &.{
                 .{ .name = "content-type", .value = "text/html" },
                 .{ .name = "cache-control", .value = "no-cache, no-store, must-revalidate" },
             },
-        });
+            refreshed_auth_cookie,
+            null,
+        );
         return;
     }
 

@@ -54,8 +54,7 @@ pub fn handleLogin(req: *std.http.Server.Request, auth_ctx: *auth.AuthContext, r
     if (auth_ctx.verifyCredentials(form_username, form_password)) {
         const jwt = try auth_ctx.generateJwt(form_username);
         defer auth_ctx.allocator.free(jwt);
-        const secure_attr: []const u8 = if (secure_cookies) "; Secure" else "";
-        const cookie = try std.fmt.allocPrint(req_alloc, "token={s}; HttpOnly{s}; SameSite=Lax; Path=/", .{ jwt, secure_attr });
+        const cookie = try auth.formatAuthCookie(req_alloc, jwt, secure_cookies);
 
         try req.respond("", .{
             .status = .see_other,
