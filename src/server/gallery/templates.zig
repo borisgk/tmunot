@@ -195,7 +195,7 @@ pub fn renderSharedModals(writer: anytype) !void {
         \\            <svg viewBox="0 0 24 24"><path fill="currentColor" d="M20 6h-8l-2-2H4c-1.11 0-1.99.89-1.99 2L2 18c0 1.11.89 2 2 2h16c1.11 0 2-.89 2-2V8c0-1.11-.89-2-2-2zm-1 8h-3v3h-2v-3h-3v-2h3V9h2v3h3v2z"/></svg>
         \\            <span>Add to album</span>
         \\        </button>
-        \\        <button class="md-menu-item md-menu-item--danger" id="menu-delete" hx-post="/delete-batch" :hx-vals='`js:{uuids: "${activeMenuPhoto}"}`' hx-swap="none" @click="closeMenu(); if(!confirm('Are you sure you want to delete this photo?')) { event.preventDefault(); event.stopPropagation(); }">
+        \\        <button class="md-menu-item md-menu-item--danger" id="menu-delete" @click="deleteSinglePhoto()">
         \\            <svg viewBox="0 0 24 24"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>
         \\            <span>Delete</span>
         \\        </button>
@@ -300,7 +300,7 @@ pub fn renderSelectionActions(writer: anytype) !void {
         \\      <button class="md-selection-icon-btn" id="bulk-add-to-album-btn" @click="openAddToAlbumModal()" title="Add to album" aria-label="Add to album">
         \\          <svg viewBox="0 0 24 24"><path fill="currentColor" d="M20 6h-8l-2-2H4c-1.11 0-1.99.89-1.99 2L2 18c0 1.11.89 2 2 2h16c1.11 0 2-.89 2-2V8c0-1.11-.89-2-2-2zm-1 8h-3v3h-2v-3h-3v-2h3V9h2v3h3v2z"/></svg>
         \\      </button>
-        \\      <button class="md-selection-icon-btn" hx-post="/delete-batch" hx-vals='js:{uuids: selectedPhotos.join(",")}' hx-swap="none" title="Delete selected" aria-label="Delete selected" style="color: var(--md-sys-color-error, #ba1a1a);" @click="if(!confirm(`Are you sure you want to delete ${selectedPhotos.length} photos?`)) { event.preventDefault(); event.stopPropagation(); }">
+        \\      <button class="md-selection-icon-btn" @click="deleteSelectedPhotos()" title="Delete selected" aria-label="Delete selected" style="color: var(--md-sys-color-error, #ba1a1a);">
         \\          <svg viewBox="0 0 24 24"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>
         \\      </button>
         \\  </div>

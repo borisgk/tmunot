@@ -266,6 +266,40 @@ document.addEventListener('alpine:init', () => {
             // Placeholder for bulk download
             alert('Bulk download initiated');
         },
+        async deleteSinglePhoto() {
+            const uuid = this.activeMenuPhoto;
+            this.closeMenu();
+            if (!uuid) return;
+            if (!confirm('Are you sure you want to delete this photo?')) return;
+            await this.deletePhotosByUuids([uuid]);
+        },
+        async deleteSelectedPhotos() {
+            const uuids = [...this.selectedPhotos];
+            if (uuids.length === 0) return;
+            const label = uuids.length === 1 ? 'this photo' : `${uuids.length} photos`;
+            if (!confirm(`Are you sure you want to delete ${label}?`)) return;
+            await this.deletePhotosByUuids(uuids);
+        },
+        async deletePhotosByUuids(uuids) {
+            try {
+                const body = `uuids=${encodeURIComponent(uuids.join(','))}`;
+                const res = await fetch('/delete-batch', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                    body
+                });
+                if (res.ok) {
+                    this.clearSelection();
+                    window.location.reload();
+                } else {
+                    const text = await res.text();
+                    alert(`Failed to delete photo(s): ${text || res.status}`);
+                }
+            } catch (e) {
+                console.error(e);
+                alert('Error deleting photo(s).');
+            }
+        },
         addSelectedPhotosToAlbum() {
             const selectedRadio = document.querySelector('input[name="selected-album"]:checked');
             if (!selectedRadio) {

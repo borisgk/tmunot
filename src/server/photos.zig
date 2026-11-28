@@ -209,40 +209,50 @@ pub fn handleChangeDate(req: *std.http.Server.Request, req_alloc: std.mem.Alloca
     try req.respond("Bad Request", .{ .status = .bad_request });
 }
 
+fn isVideoExtension(ext: []const u8) bool {
+    return std.mem.eql(u8, ext, "mp4") or
+        std.mem.eql(u8, ext, "mov") or
+        std.mem.eql(u8, ext, "m4v") or
+        std.mem.eql(u8, ext, "webm") or
+        std.mem.eql(u8, ext, "avi");
+}
+
+fn deleteMediaFiles(io: std.Io, alloc: std.mem.Allocator, config: config_mod.Config, l: db.LocationRecord, photo_uuid: []const u8) !void {
+    const thumb_ext = if (isVideoExtension(l.extension)) "jpg" else l.extension;
+    const orig_path = try std.fmt.allocPrint(alloc, "{s}/{s}/{s}/{s}/{s}.{s}", .{ config.originals_dir, l.username, l.year, l.month, photo_uuid, l.extension });
+    const prev_path = try std.fmt.allocPrint(alloc, "{s}/{s}/{s}/{s}/{s}.{s}", .{ config.previews_dir, l.username, l.year, l.month, photo_uuid, l.extension });
+    const thumb_path = try std.fmt.allocPrint(alloc, "{s}/{s}/{s}/{s}/{s}.{s}", .{ config.thumbnails_dir, l.username, l.year, l.month, photo_uuid, thumb_ext });
+    const hover_path = try std.fmt.allocPrint(alloc, "{s}/{s}/{s}/{s}/{s}.mp4", .{ config.hover_previews_dir, l.username, l.year, l.month, photo_uuid });
+
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteFile(io, orig_path) catch |err| if (err != error.FileNotFound) std.debug.print("Failed to delete orig: {}\n", .{err});
+    cwd.deleteFile(io, prev_path) catch |err| if (err != error.FileNotFound) std.debug.print("Failed to delete prev: {}\n", .{err});
+    cwd.deleteFile(io, thumb_path) catch |err| if (err != error.FileNotFound) std.debug.print("Failed to delete thumb: {}\n", .{err});
+    cwd.deleteFile(io, hover_path) catch {};
+}
+
 pub fn handleDeletePhoto(req: *std.http.Server.Request, io: std.Io, req_alloc: std.mem.Allocator, username: []const u8, target: []const u8, config: config_mod.Config) !void {
     const photo_uuid = target[8..];
 
     const loc = try db.getPhotoLocationForUser(username, photo_uuid, req_alloc);
     if (loc) |l| {
         if (std.mem.eql(u8, l.username, username)) {
-            const orig_path = try std.fmt.allocPrint(req_alloc, "{s}/{s}/{s}/{s}/{s}.{s}", .{ config.originals_dir, l.username, l.year, l.month, photo_uuid, l.extension });
-            const prev_path = try std.fmt.allocPrint(req_alloc, "{s}/{s}/{s}/{s}/{s}.{s}", .{ config.previews_dir, l.username, l.year, l.month, photo_uuid, l.extension });
-            const thumb_path = try std.fmt.allocPrint(req_alloc, "{s}/{s}/{s}/{s}/{s}.{s}", .{ config.thumbnails_dir, l.username, l.year, l.month, photo_uuid, l.extension });
-            const hover_path = try std.fmt.allocPrint(req_alloc, "{s}/{s}/{s}/{s}/{s}.mp4", .{ config.hover_previews_dir, l.username, l.year, l.month, photo_uuid });
-
-            const cwd = std.Io.Dir.cwd();
-            cwd.deleteFile(io, orig_path) catch |err| std.debug.print("Failed to delete orig: {}\n", .{err});
-            cwd.deleteFile(io, prev_path) catch |err| std.debug.print("Failed to delete prev: {}\n", .{err});
-            cwd.deleteFile(io, thumb_path) catch |err| std.debug.print("Failed to delete thumb: {}\n", .{err});
-            cwd.deleteFile(io, hover_path) catch {};
-
+            try deleteMediaFiles(io, req_alloc, config, l, photo_uuid);
             try db.deletePhoto(username, photo_uuid);
-
             try req.respond("Deleted", .{});
             return;
         } else {
             try req.respond("Forbidden", .{ .status = .forbidden });
             return;
         }
-        try req.respond("Not Found", .{ .status = .not_found });
-        return;
     }
+    try req.respond("Not Found", .{ .status = .not_found });
 }
 
 pub fn handleDeleteBatch(req: *std.http.Server.Request, io: std.Io, req_alloc: std.mem.Allocator, username: []const u8, config: config_mod.Config) !void {
     var buf: [4096]u8 = undefined;
     var r = req.readerExpectNone(&buf);
-    const body_str = r.allocRemaining(req_alloc, .limited(4 * 1024)) catch |err| {
+    const body_str = r.allocRemaining(req_alloc, .limited(1024 * 1024)) catch |err| {
         std.debug.print("Failed to read body: {}\n", .{err});
         try req.respond("Bad Request", .{ .status = .bad_request });
         return;
@@ -268,28 +278,18 @@ pub fn handleDeleteBatch(req: *std.http.Server.Request, io: std.Io, req_alloc: s
         while (uuid_it.next()) |uuid| {
             const trimmed = std.mem.trim(u8, uuid, " ");
             if (trimmed.len != 36) continue;
-            
+
             const loc = try db.getPhotoLocationForUser(username, trimmed, req_alloc);
             if (loc) |l| {
                 if (std.mem.eql(u8, l.username, username)) {
-                    const orig_path = try std.fmt.allocPrint(req_alloc, "{s}/{s}/{s}/{s}/{s}.{s}", .{ config.originals_dir, l.username, l.year, l.month, trimmed, l.extension });
-                    const prev_path = try std.fmt.allocPrint(req_alloc, "{s}/{s}/{s}/{s}/{s}.{s}", .{ config.previews_dir, l.username, l.year, l.month, trimmed, l.extension });
-                    const thumb_path = try std.fmt.allocPrint(req_alloc, "{s}/{s}/{s}/{s}/{s}.{s}", .{ config.thumbnails_dir, l.username, l.year, l.month, trimmed, l.extension });
-                    const hover_path = try std.fmt.allocPrint(req_alloc, "{s}/{s}/{s}/{s}/{s}.mp4", .{ config.hover_previews_dir, l.username, l.year, l.month, trimmed });
-
-                    const cwd = std.Io.Dir.cwd();
-                    cwd.deleteFile(io, orig_path) catch {};
-                    cwd.deleteFile(io, prev_path) catch {};
-                    cwd.deleteFile(io, thumb_path) catch {};
-                    cwd.deleteFile(io, hover_path) catch {};
-
+                    try deleteMediaFiles(io, req_alloc, config, l, trimmed);
                     try db.deletePhoto(username, trimmed);
                 }
             }
         }
     }
 
-    // HTMX responds with HX-Redirect to refresh page
+    // Respond 200 OK (and keep HX-Redirect for any HTMX callers)
     try req.respond("", .{
         .status = .ok,
         .extra_headers = &.{
