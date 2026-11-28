@@ -180,7 +180,6 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
     var header_csrf: []const u8 = "";
     var boundary_buf: [128]u8 = undefined;
     var multipart_boundary: []const u8 = "";
-    var is_htmx = false;
     var it = req.iterateHeaders();
     while (it.next()) |header| {
         if (std.ascii.eqlIgnoreCase(header.name, "cookie")) {
@@ -199,8 +198,6 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
             }
         } else if (std.ascii.eqlIgnoreCase(header.name, "x-csrf-token")) {
             header_csrf = header.value;
-        } else if (std.ascii.eqlIgnoreCase(header.name, "hx-request")) {
-            is_htmx = std.mem.eql(u8, header.value, "true");
         } else if (std.ascii.eqlIgnoreCase(header.name, "content-type")) {
             if (std.mem.indexOf(u8, header.value, "boundary=")) |boundary_idx| {
                 var b_val = header.value[boundary_idx + 9..];
@@ -231,7 +228,16 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
         }
     }
 
-    if (req.head.method == .GET and (std.mem.eql(u8, target, "/") or std.mem.startsWith(u8, target, "/?"))) {
+    if ((req.head.method == .GET or req.head.method == .HEAD) and (std.mem.eql(u8, target, "/") or std.mem.startsWith(u8, target, "/?"))) {
+        if (req.head.method == .HEAD) {
+            try req.respond("", .{
+                .extra_headers = &.{
+                    .{ .name = "content-type", .value = "text/html" },
+                    .{ .name = "cache-control", .value = "no-store, no-cache, must-revalidate, proxy-revalidate" },
+                },
+            });
+            return;
+        }
         if (is_authenticated) {
             var new_cookie: ?[]const u8 = null;
             if (cookie_csrf.len == 0) {
@@ -241,8 +247,12 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
             }
 
             var year_filter: ?[]const u8 = null;
+            var grid_only = false;
             if (std.mem.startsWith(u8, target, "/?")) {
                 year_filter = try getQueryParam(req_alloc, target, "year");
+                if (try getQueryParam(req_alloc, target, "partial")) |p| {
+                    grid_only = std.mem.eql(u8, p, "1") or std.mem.eql(u8, p, "true");
+                }
             }
 
             const html = try server_gallery.generateGalleryHtml(
@@ -250,7 +260,7 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
                 username orelse "admin",
                 config.gallery_thumbnail_height,
                 year_filter,
-                is_htmx,
+                grid_only,
             );
             defer std.heap.page_allocator.free(html);
             
@@ -539,7 +549,7 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
         return;
     }
 
-    if (std.mem.startsWith(u8, target, "/api/profile-modal") or std.mem.startsWith(u8, target, "/api/users/me")) {
+    if (std.mem.startsWith(u8, target, "/api/users/me")) {
         if (!is_authenticated or username == null) {
             try req.respond("Unauthorized", .{ .status = .unauthorized });
             return;
@@ -561,7 +571,6 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
         try req.respond("", .{
             .status = .ok,
             .extra_headers = &.{
-                .{ .name = "HX-Redirect", .value = "/" },
                 .{ .name = "set-cookie", .value = cookie },
             },
         });

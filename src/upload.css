@@ -79,7 +79,6 @@
     font-weight: 700;
     color: var(--md-sys-color-on-surface);
     margin-bottom: 1rem;
-    display: none; /* hidden until files exist */
 }
 
 .staged-list {

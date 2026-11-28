@@ -1,4 +1,4 @@
-[x-cloak] {
+[hidden] {
     display: none !important;
 }
 
@@ -140,7 +140,12 @@ body {
     transform: scale(0.95);
 }
 
-/* Year Delimiter styling */
+/* Year Delimiter & Below-the-Fold Rendering Deferral */
+.year-section + .year-section {
+    content-visibility: auto;
+    contain-intrinsic-size: auto none auto 660px;
+}
+
 .year-delimiter {
     font-size: 1.5rem;
     font-weight: 500;
@@ -227,16 +232,18 @@ body {
     border-radius: var(--md-sys-shape-corner-extra-small);
 }
 
-.card video {
+.card video,
+.card-hover-video,
+.card-fallback-video {
     width: 100%;
     height: 100%;
     object-fit: cover;
     display: block;
     border-radius: var(--md-sys-shape-corner-extra-small);
     position: absolute;
-    top: 0;
-    left: 0;
+    inset: 0;
     z-index: 1;
+    pointer-events: none;
 }
 
 /* Premium Google Photos Play Icon Overlay */
@@ -297,49 +304,314 @@ body {
     opacity: 1;
 }
 
-/* Lightbox */
-.lightbox {
-    display: none;
-    position: fixed;
-    z-index: 1000;
-    top: 0;
-    left: 0;
+/* Native Modal Dialogs & Lightbox */
+dialog:modal {
+    overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+    background-color: rgba(17, 19, 24, 0.55);
+}
+
+.md-dialog {
+    margin: auto;
+    border: none;
+    background: var(--md-sys-color-surface-container);
+    color: var(--md-sys-color-on-surface);
+    padding: 24px;
+    border-radius: 28px;
+    width: min(400px, calc(100vw - 32px));
+    max-height: 90vh;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
+}
+
+.md-dialog--narrow {
+    width: min(350px, calc(100vw - 32px));
+}
+
+.md-dialog--wide {
+    width: min(900px, calc(100vw - 32px));
+}
+
+.md-dialog--wide[open] {
+    display: flex;
+    flex-direction: column;
+}
+
+.md-dialog__header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    margin-bottom: 16px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.md-dialog__title {
+    margin: 0 0 16px 0;
+    color: var(--md-sys-color-on-surface);
+    font-size: 1.375rem;
+    font-weight: 500;
+}
+
+.md-dialog__header .md-dialog__title {
+    margin-bottom: 0;
+}
+
+.md-dialog__subtitle {
+    margin: 4px 0 0 0;
+    font-size: 0.875rem;
+    color: var(--md-sys-color-on-surface-variant);
+}
+
+.md-dialog__close {
+    background: transparent;
+    border: none;
+    color: var(--md-sys-color-on-surface-variant);
+    padding: 8px;
+    border-radius: 50%;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.md-dialog__close:hover {
+    background: var(--md-sys-color-surface-container-high);
+}
+
+.md-dialog__actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 24px;
+}
+
+.md-field {
+    margin-bottom: 16px;
+}
+
+.md-field label {
+    display: block;
+    font-weight: 500;
+    margin-bottom: 4px;
+    font-size: 0.9rem;
+    color: var(--md-sys-color-on-surface);
+}
+
+.md-input {
     width: 100%;
-    height: 100%;
-    background-color: rgba(17, 19, 24, 0.9);
-    opacity: 0;
-    transition: opacity var(--md-sys-motion-duration-medium) var(--md-sys-motion-easing-standard);
+    padding: 12px;
+    border-radius: 12px;
+    border: 1px solid var(--md-sys-color-outline);
+    background: var(--md-sys-color-surface);
+    color: var(--md-sys-color-on-surface);
+    font-family: inherit;
+    font-size: 1rem;
+    box-sizing: border-box;
+}
+
+.md-btn-text {
+    background: transparent;
+    color: var(--md-sys-color-primary);
+    border: none;
+    padding: 10px 16px;
+    border-radius: 20px;
+    font-weight: 500;
+    cursor: pointer;
+    font-family: inherit;
+}
+
+.md-btn-text:hover {
+    background: var(--md-sys-color-surface-container-high);
+}
+
+.md-btn-filled {
+    background: var(--md-sys-color-primary);
+    color: var(--md-sys-color-on-primary);
+    border: none;
+    padding: 10px 24px;
+    border-radius: 20px;
+    font-weight: 500;
+    cursor: pointer;
+    font-family: inherit;
+}
+
+.md-btn-filled:hover {
+    opacity: 0.92;
+}
+
+.md-btn-filled:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.metadata-body {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 24px;
+    overflow-y: auto;
+    flex: 1;
+    padding-right: 4px;
+}
+
+.metadata-media {
+    flex: 1 1 380px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    align-self: flex-start;
+    position: sticky;
+    top: 0;
+}
+
+.metadata-media img,
+.metadata-media video {
+    width: 100%;
+    max-height: 60vh;
+    object-fit: contain;
+    border-radius: 12px;
+    background: var(--md-sys-color-surface-container-high);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+}
+
+.metadata-list {
+    flex: 1 1 300px;
+    display: flex;
+    flex-direction: column;
+}
+
+.metadata-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.875rem;
+}
+
+.metadata-table tr {
+    border-bottom: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.metadata-table th {
+    width: 42%;
+    text-align: left;
+    font-weight: 500;
+    color: var(--md-sys-color-on-surface-variant);
+    padding: 8px 16px 8px 4px;
+    vertical-align: top;
+}
+
+.metadata-table td {
+    color: var(--md-sys-color-on-surface);
+    word-break: break-word;
+    padding: 8px 4px;
+}
+
+.metadata-status {
+    text-align: center;
+    padding: 32px 16px;
+    color: var(--md-sys-color-on-surface-variant);
+}
+
+.metadata-error {
+    color: var(--md-sys-color-error);
+    padding: 16px;
+    background: var(--md-sys-color-error-container);
+    border-radius: 12px;
+}
+
+.album-list-container {
+    overflow-y: auto;
+    max-height: 300px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.album-list-empty {
+    text-align: center;
+    color: var(--md-sys-color-outline);
+    padding: 16px 0;
+}
+
+.album-radio-option {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px;
+    border-radius: 12px;
+    background: var(--md-sys-color-surface-container-high);
+    cursor: pointer;
+    transition: background 0.15s;
+}
+
+.album-radio-option input[type="radio"] {
+    accent-color: var(--md-sys-color-primary);
+}
+
+.album-radio-info {
+    display: flex;
+    flex-direction: column;
+}
+
+.album-radio-name {
+    color: var(--md-sys-color-on-surface);
+    font-weight: 500;
+}
+
+.album-radio-count {
+    font-size: 0.8rem;
+    color: var(--md-sys-color-outline);
+}
+
+/* Native <dialog> Lightbox */
+.lightbox-dialog {
+    border: none;
+    background: transparent;
+    padding: 0;
+    margin: 0;
+    max-width: none;
+    max-height: none;
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+}
+
+.lightbox-dialog[open] {
+    display: flex;
     justify-content: center;
     align-items: center;
 }
 
-.lightbox.active {
-    display: flex;
-    opacity: 1;
+.lightbox-dialog::backdrop {
+    background-color: rgba(17, 19, 24, 0.92);
 }
 
-.lightbox img {
+.lightbox-stage {
+    display: flex;
+    justify-content: center;
+    align-items: center;
     width: 100%;
     height: 100%;
-    max-width: 100%;
-    max-height: 100vh;
-    border-radius: 0;
-    box-shadow: none;
-    transform: scale(0.95);
-    transition: transform var(--md-sys-motion-duration-medium) var(--md-sys-motion-easing-standard);
-    object-fit: contain;
 }
 
-.lightbox.active img {
-    transform: scale(1);
+.lightbox-stage img,
+.lightbox-stage video {
+    max-width: 100%;
+    max-height: 100vh;
+    object-fit: contain;
 }
 
 .close-btn {
     position: absolute;
     top: 20px;
     right: 30px;
+    background: transparent;
+    border: none;
     color: white;
     font-size: 40px;
+    line-height: 1;
     font-weight: bold;
     cursor: pointer;
     opacity: 0.7;
@@ -348,6 +620,31 @@ body {
 }
 
 .close-btn:hover {
+    opacity: 1;
+}
+
+.toast-region {
+    position: fixed;
+    inset: auto;
+    margin: 0;
+    border: none;
+    bottom: 24px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: var(--md-sys-color-inverse-surface, #313033);
+    color: var(--md-sys-color-inverse-on-surface, #f4eff4);
+    padding: 12px 24px;
+    border-radius: 100px;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+    z-index: 9999;
+    font-size: 0.9rem;
+    font-weight: 500;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.25s;
+}
+
+.toast-region.show {
     opacity: 1;
 }
 
@@ -590,29 +887,26 @@ body {
     transform: scale(0.92);
 }
 
-/* Floating Menu Container */
+/* Floating Menu Container (Native Popover) */
 .md-menu {
     position: fixed;
+    inset: auto;
+    margin: 0;
+    border: none;
     z-index: 1100;
     background: var(--md-sys-color-surface-container-high);
     border-radius: var(--md-sys-shape-corner-small); /* 8px corner */
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.16), 0 1px 3px rgba(0, 0, 0, 0.1);
-    min-width: 140px;
+    min-width: 180px;
     padding: 6px 0;
-    opacity: 0;
-    transform: scale(0.92);
-    transform-origin: top right;
-    transition: opacity 150ms var(--md-sys-motion-easing-standard), 
-                transform 150ms var(--md-sys-motion-easing-standard);
-    pointer-events: none;
+}
+
+.md-menu:not([popover]) {
     display: none;
 }
 
 .md-menu.active {
     display: block;
-    opacity: 1;
-    transform: scale(1);
-    pointer-events: auto;
 }
 
 .md-menu-item {
@@ -750,13 +1044,39 @@ body.selection-mode .card-select-checkbox {
     background: var(--md-sys-color-primary);
 }
 
+/* Pure-CSS Selection Mode & Header Controls */
+.header-user-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.selection-actions-container {
+    display: inline-flex;
+    align-items: center;
+}
+
+body:not(.selection-mode) .when-selecting {
+    display: none;
+}
+
+body.selection-mode .when-normal {
+    display: none;
+}
+
+.md-top-app-bar__left .md-selection-icon-btn {
+    margin-left: 0;
+}
+
 /* App bar selection mode transitions */
+body.selection-mode .md-top-app-bar,
 .md-top-app-bar.selection-mode {
     background: var(--md-sys-color-primary-container);
     color: var(--md-sys-color-on-primary-container);
     border-bottom-color: var(--md-sys-color-primary);
 }
 
+body.selection-mode .md-top-app-bar .md-top-app-bar__title,
 .md-top-app-bar.selection-mode .md-top-app-bar__title {
     color: var(--md-sys-color-on-primary-container);
     font-weight: 700;

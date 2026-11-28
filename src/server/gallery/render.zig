@@ -2,12 +2,32 @@ const std = @import("std");
 const db = @import("../../db.zig");
 const templates = @import("templates.zig");
 
+fn renderPhotoGrid(writer: anytype, photos: []const db.PhotoRecord) !void {
+    var last_year: ?[]const u8 = null;
+    for (photos, 0..) |r, idx| {
+        const ym = templates.getDisplayYearMonth(r);
+        if (last_year == null or !std.mem.eql(u8, last_year.?, ym.year)) {
+            if (last_year != null) {
+                try templates.renderGallerySpacer(writer);
+                try writer.writeAll("</div>\n</section>\n");
+            }
+            try writer.print("<section class=\"year-section\">\n<h2 class=\"year-delimiter\">{s}</h2>\n<div class=\"gallery\">\n", .{ym.year});
+            last_year = ym.year;
+        }
+        try templates.renderMediaCard(writer, r, idx);
+    }
+    if (last_year != null) {
+        try templates.renderGallerySpacer(writer);
+        try writer.writeAll("</div>\n</section>\n");
+    }
+}
+
 pub fn generateGalleryHtml(
     allocator: std.mem.Allocator,
     username: []const u8,
     thumbnail_height: i32,
     year_filter: ?[]const u8,
-    hx_grid_only: bool,
+    grid_only: bool,
 ) ![]u8 {
     _ = allocator;
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -18,93 +38,40 @@ pub fn generateGalleryHtml(
     errdefer aw.deinit();
     const writer = &aw.writer;
 
-    if (hx_grid_only) {
-        // Retrieve filtered user photos from SQLite chronologically.
-        const photos = try db.getUserPhotosFiltered(username, year_filter, alloc);
+    const photos = try db.getUserPhotosFiltered(username, year_filter, alloc);
 
-        var last_year: ?[]const u8 = null;
-        for (photos, 0..) |r, idx| {
-            const ym = templates.getDisplayYearMonth(r);
-            if (last_year == null or !std.mem.eql(u8, last_year.?, ym.year)) {
-                if (last_year != null) {
-                    try templates.renderGallerySpacer(writer);
-                    try writer.writeAll("</div>\n");
-                }
-                try writer.print("<h2 class=\"year-delimiter\">{s}</h2>\n<div class=\"gallery\">\n", .{ym.year});
-                last_year = ym.year;
-            }
-            try templates.renderMediaCard(writer, r, idx);
-        }
-        if (last_year != null) {
-            try templates.renderGallerySpacer(writer);
-            try writer.writeAll("</div>\n");
-        }
-
+    if (grid_only) {
+        try renderPhotoGrid(writer, photos);
         return try aw.toOwnedSlice();
     }
 
-    // Retrieve filtered user photos from SQLite chronologically.
-    const photos = try db.getUserPhotosFiltered(username, year_filter, alloc);
-
     try writer.writeAll(templates.gallery_head_start);
-
-    // 1. Dynamic style tag
     try templates.renderDynamicStyle(writer, thumbnail_height);
 
-    // 2. Dynamic LCP Preload in HTML Head: If there are photos, preload the first thumbnail immediately
     if (photos.len > 0) {
         const first_photo = photos[0];
-        try templates.renderPreloadTag(writer, first_photo.uuid, first_photo.extension);
+        try templates.renderPreloadTag(writer, first_photo.uuid, first_photo.extension, first_photo.version);
     }
 
     try writer.writeAll(templates.gallery_body_top);
 
-    // Collect unique years for dynamic filtering dropdown
     const years_list = try db.getUserPhotoYears(username, alloc);
-
-    // Render filter select
     try templates.renderFilterSelect(writer, years_list, year_filter);
 
-    // Get user to see if admin & avatar
     const user_opt = try db.getUser(username, alloc);
     const is_admin = if (user_opt) |u| u.is_admin else false;
     const avatar_ext = if (user_opt) |u| u.avatar_ext else null;
 
-    // Render logout/topbar actions
     try templates.renderLogout(writer, is_admin, username, avatar_ext);
-
-    // Render selection actions
     try templates.renderSelectionActions(writer);
 
     try writer.writeAll(templates.gallery_header_end);
-
     try writer.writeAll(templates.gallery_main_start);
 
-    // Render photos
-    var last_year: ?[]const u8 = null;
-    for (photos, 0..) |r, idx| {
-        const ym = templates.getDisplayYearMonth(r);
-        if (last_year == null or !std.mem.eql(u8, last_year.?, ym.year)) {
-            if (last_year != null) {
-                try templates.renderGallerySpacer(writer);
-                try writer.writeAll("</div>\n");
-            }
-            try writer.print("<h2 class=\"year-delimiter\">{s}</h2>\n<div class=\"gallery\">\n", .{ym.year});
-            last_year = ym.year;
-        }
-        try templates.renderMediaCard(writer, r, idx);
-    }
-
-    if (last_year != null) {
-        try templates.renderGallerySpacer(writer);
-        try writer.writeAll("</div>\n");
-    }
+    try renderPhotoGrid(writer, photos);
 
     try writer.writeAll(templates.gallery_lightbox);
-
-    // Render shared modals
     try templates.renderSharedModals(writer);
-
     try writer.writeAll(templates.gallery_footer);
 
     return try aw.toOwnedSlice();
@@ -120,7 +87,6 @@ pub fn generateAlbumsHtml(allocator: std.mem.Allocator, username: []const u8) ![
     errdefer aw.deinit();
     const writer = &aw.writer;
 
-    // Retrieve user albums
     const albums = try db.getAlbums(username, alloc);
 
     try writer.writeAll(templates.albums_head_start);
@@ -176,24 +142,18 @@ pub fn generateAlbumDetailHtml(allocator: std.mem.Allocator, username: []const u
     const photos = try db.getAlbumPhotos(username, album_uuid, alloc);
 
     try writer.writeAll(templates.album_detail_head_start);
-
     try templates.writeEscapedHtml(writer, album.name);
-
     try writer.writeAll(templates.album_detail_head_end);
 
-    // 1. Dynamic style tag
     try templates.renderDynamicStyle(writer, thumbnail_height);
 
-    // 2. LCP Preload tag
     if (photos.len > 0) {
         const first_photo = photos[0];
-        try templates.renderPreloadTag(writer, first_photo.uuid, first_photo.extension);
+        try templates.renderPreloadTag(writer, first_photo.uuid, first_photo.extension, first_photo.version);
     }
 
     try writer.writeAll(templates.album_detail_body_top);
-
     try templates.writeEscapedHtml(writer, album.name);
-
     try writer.writeAll(templates.album_detail_body_title_end);
 
     const user_opt = try db.getUser(username, alloc);
@@ -204,9 +164,7 @@ pub fn generateAlbumDetailHtml(allocator: std.mem.Allocator, username: []const u
     try templates.renderSelectionActions(writer);
 
     try writer.writeAll(templates.album_detail_main_start);
-
     try templates.writeEscapedHtml(writer, album.name);
-
     try writer.writeAll(templates.album_detail_desc_start);
 
     if (album.description) |desc| {
@@ -218,23 +176,7 @@ pub fn generateAlbumDetailHtml(allocator: std.mem.Allocator, username: []const u
     if (photos.len == 0) {
         try templates.renderAlbumPhotosEmpty(writer);
     } else {
-        var last_year: ?[]const u8 = null;
-        for (photos, 0..) |r, idx| {
-            const ym = templates.getDisplayYearMonth(r);
-            if (last_year == null or !std.mem.eql(u8, last_year.?, ym.year)) {
-                if (last_year != null) {
-                    try templates.renderGallerySpacer(writer);
-                    try writer.writeAll("</div>\n");
-                }
-                try writer.print("<h2 class=\"year-delimiter\">{s}</h2>\n<div class=\"gallery\">\n", .{ym.year});
-                last_year = ym.year;
-            }
-            try templates.renderMediaCard(writer, r, idx);
-        }
-        if (last_year != null) {
-            try templates.renderGallerySpacer(writer);
-            try writer.writeAll("</div>\n");
-        }
+        try renderPhotoGrid(writer, photos);
     }
 
     try writer.writeAll(templates.gallery_lightbox);

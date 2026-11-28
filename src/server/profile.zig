@@ -2,31 +2,8 @@ const std = @import("std");
 const auth = @import("../auth.zig");
 const config_mod = @import("../config.zig");
 const db = @import("../db.zig");
-const templates = @import("gallery/templates.zig");
 
 pub fn handleProfileApi(req: *std.http.Server.Request, io: std.Io, req_alloc: std.mem.Allocator, auth_ctx: *auth.AuthContext, config: config_mod.Config, username: []const u8, target: []const u8) !void {
-    if (req.head.method == .GET and std.mem.eql(u8, target, "/api/profile-modal")) {
-        const u_opt = try db.getUser(username, req_alloc);
-        const u = u_opt orelse {
-            try req.respond("User not found", .{ .status = .not_found });
-            return;
-        };
-        defer {
-            req_alloc.free(u.username);
-            req_alloc.free(u.password_hash);
-            req_alloc.free(u.real_name);
-            if (u.avatar_ext) |ext| req_alloc.free(ext);
-        }
-
-        var aw = std.Io.Writer.Allocating.init(req_alloc);
-        defer aw.deinit();
-        try templates.renderProfileModal(&aw.writer, u.username, u.real_name);
-        const final_html = try aw.toOwnedSlice();
-
-        try req.respond(final_html, .{ .extra_headers = &.{.{ .name = "content-type", .value = "text/html" }} });
-        return;
-    }
-
     if (req.head.method == .GET and std.mem.eql(u8, target, "/api/users/me")) {
         const u_opt = try db.getUser(username, req_alloc);
         const u = u_opt orelse {

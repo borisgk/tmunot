@@ -291,13 +291,7 @@ pub fn handleDeleteBatch(req: *std.http.Server.Request, io: std.Io, req_alloc: s
         }
     }
 
-    // Respond 200 OK (and keep HX-Redirect for any HTMX callers)
-    try req.respond("", .{
-        .status = .ok,
-        .extra_headers = &.{
-            .{ .name = "HX-Redirect", .value = "/" },
-        },
-    });
+    try req.respond("", .{ .status = .ok });
 }
 
 pub fn handleRegeneratePhotos(req: *std.http.Server.Request, io: std.Io, req_alloc: std.mem.Allocator, username: []const u8, config: config_mod.Config) !void {

@@ -1,158 +1,235 @@
-document.addEventListener('alpine:init', () => {
-    Alpine.data('uploadState', () => ({
-        dragover: false,
-        queuedFiles: [],
-        uploading: false,
-        errorMessage: '',
-        defaultThumbnail: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="%233858e9"><path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"/></svg>',
+(() => {
+    const { getCsrfToken } = window.Tmunot;
 
-        formatBytes(bytes) {
-            if (bytes === 0) return '0 Bytes';
-            const k = 1024;
-            const sizes = ['Bytes', 'KB', 'MB', 'GB'];
-            const i = Math.floor(Math.log(bytes) / Math.log(k));
-            return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
-        },
+    const dropzone = document.getElementById('dropzone');
+    const fileInput = document.getElementById('file-input');
+    const stagedTitle = document.getElementById('staged-title');
+    const stagedCount = document.getElementById('staged-count');
+    const stagedList = document.getElementById('staged-list');
+    const itemTemplate = document.getElementById('staged-item-template');
+    const errorEl = document.getElementById('error-message');
+    const uploadBtn = document.getElementById('upload-btn');
 
-        showError(msg) {
-            this.errorMessage = msg;
-            setTimeout(() => {
-                this.errorMessage = '';
+    if (!dropzone || !fileInput || !stagedList || !itemTemplate || !uploadBtn) return;
+
+    const DEFAULT_THUMBNAIL = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="%233858e9"><path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"/></svg>';
+
+    const queuedItems = [];
+    let uploading = false;
+    let errorTimer = null;
+
+    function formatBytes(bytes) {
+        if (bytes === 0) return '0 Bytes';
+        const k = 1024;
+        const sizes = ['Bytes', 'KB', 'MB', 'GB'];
+        const i = Math.floor(Math.log(bytes) / Math.log(k));
+        return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
+    }
+
+    function showError(msg) {
+        if (!errorEl) return;
+        errorEl.textContent = msg;
+        errorEl.hidden = !msg;
+        if (errorTimer) clearTimeout(errorTimer);
+        if (msg) {
+            errorTimer = setTimeout(() => {
+                errorEl.hidden = true;
+                errorEl.textContent = '';
             }, 6000);
-        },
+        }
+    }
 
-        handleFiles(files) {
-            for (let i = 0; i < files.length; i++) {
-                const file = files[i];
-                if (!file.type.startsWith('image/') && !file.type.startsWith('video/')) {
-                    this.showError('Only image and video files are allowed.');
-                    continue;
-                }
+    function syncView() {
+        const hasFiles = queuedItems.length > 0;
+        dropzone.hidden = hasFiles;
+        stagedTitle.hidden = !hasFiles;
+        stagedList.hidden = !hasFiles;
+        stagedCount.textContent = String(queuedItems.length);
+        uploadBtn.disabled = !hasFiles || uploading;
+    }
 
-                // Avoid duplicates in the visual queue
-                if (this.queuedFiles.some(f => f.file.name === file.name && f.file.size === file.size)) {
-                    continue;
-                }
+    function removeItem(item) {
+        if (uploading) return;
+        const idx = queuedItems.indexOf(item);
+        if (idx === -1) return;
+        queuedItems.splice(idx, 1);
+        if (item.objectUrl) URL.revokeObjectURL(item.objectUrl);
+        item.el.remove();
+        syncView();
+    }
 
-                this.queuedFiles.push({
-                    id: Math.random().toString(36).substring(2, 11),
-                    file: file,
-                    name: file.name,
-                    size: file.size,
-                    thumbnail: null,
-                    progress: 0,
-                    status: 'queued', // queued, processing, done
-                    error: false
-                });
+    function handleFiles(fileList) {
+        for (const file of fileList) {
+            if (!file.type.startsWith('image/') && !file.type.startsWith('video/')) {
+                showError('Only image and video files are allowed.');
+                continue;
             }
-        },
+            if (queuedItems.some((item) => item.file.name === file.name && item.file.size === file.size)) {
+                continue;
+            }
 
-        removeFile(index) {
-            this.queuedFiles.splice(index, 1);
-        },
+            const frag = itemTemplate.content.cloneNode(true);
+            const el = frag.querySelector('.staged-item');
+            const progressEl = el.querySelector('.staged-item-progress-overlay');
+            const imgEl = el.querySelector('img');
+            const nameEl = el.querySelector('.staged-item-name');
+            const sizeEl = el.querySelector('.staged-item-size');
+            const pctEl = el.querySelector('.staged-item-pct');
+            const removeBtn = el.querySelector('.remove-btn');
 
-        uploadFiles() {
-            if (this.queuedFiles.length === 0) return;
-            this.errorMessage = '';
-            this.uploading = true;
+            imgEl.src = DEFAULT_THUMBNAIL;
+            nameEl.textContent = file.name;
+            sizeEl.textContent = formatBytes(file.size);
+            pctEl.textContent = '0%';
 
-            const maxConcurrentUploads = 3;
-            let uploadIndex = 0;
-            let activeUploads = 0;
-
-            const checkAllDone = () => {
-                if (activeUploads === 0 && uploadIndex >= this.queuedFiles.length) {
-                    const errCount = this.queuedFiles.filter(f => f.error).length;
-                    if (errCount > 0) {
-                        this.showError(`${errCount} file(s) failed to upload/process properly. Redirecting...`);
-                        setTimeout(() => window.location.href = '/', 4000);
-                    } else {
-                        setTimeout(() => window.location.href = '/', 1150); // Wait for animations
-                    }
-                }
+            const item = {
+                file,
+                el,
+                progressEl,
+                imgEl,
+                pctEl,
+                removeBtn,
+                objectUrl: null,
+                error: false,
             };
 
-            const uploadNextFile = () => {
-                if (uploadIndex >= this.queuedFiles.length) {
+            removeBtn.addEventListener('click', () => removeItem(item));
+            queuedItems.push(item);
+            stagedList.appendChild(el);
+        }
+        syncView();
+    }
+
+    function startUpload() {
+        if (queuedItems.length === 0 || uploading) return;
+        showError('');
+        uploading = true;
+        uploadBtn.disabled = true;
+        for (const item of queuedItems) {
+            item.removeBtn.hidden = true;
+        }
+
+        const maxConcurrent = 3;
+        let nextIndex = 0;
+        let activeUploads = 0;
+
+        const checkAllDone = () => {
+            if (activeUploads !== 0 || nextIndex < queuedItems.length) return;
+            const errCount = queuedItems.filter((item) => item.error).length;
+            if (errCount > 0) {
+                showError(`${errCount} file(s) failed to upload/process properly. Redirecting...`);
+                setTimeout(() => { window.location.href = '/'; }, 4000);
+            } else {
+                setTimeout(() => { window.location.href = '/'; }, 1150);
+            }
+        };
+
+        const uploadNext = () => {
+            if (nextIndex >= queuedItems.length) return;
+            const item = queuedItems[nextIndex++];
+            activeUploads++;
+
+            if (item.file.size <= 50 * 1024 * 1024 && item.file.type.startsWith('image/')) {
+                item.objectUrl = URL.createObjectURL(item.file);
+                item.imgEl.src = item.objectUrl;
+            }
+
+            const formData = new FormData();
+            formData.append('images', item.file);
+
+            const xhr = new XMLHttpRequest();
+            xhr.open('POST', '/upload', true);
+            const csrfToken = getCsrfToken();
+            if (csrfToken) {
+                xhr.setRequestHeader('X-CSRF-Token', csrfToken);
+            }
+
+            xhr.upload.addEventListener('progress', (e) => {
+                if (e.lengthComputable && e.total > 0) {
+                    const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
+                    item.progressEl.style.width = `${pct}%`;
+                    item.pctEl.textContent = `${pct}%`;
+                }
+            });
+
+            xhr.upload.addEventListener('load', () => {
+                item.progressEl.style.width = '100%';
+                item.pctEl.textContent = '100%';
+                item.el.classList.add('processing');
+            });
+
+            const finish = (failed) => {
+                activeUploads--;
+                if (item.objectUrl) {
+                    URL.revokeObjectURL(item.objectUrl);
+                    item.objectUrl = null;
+                }
+                if (failed) {
+                    item.error = true;
+                    item.el.classList.remove('processing');
+                } else {
+                    setTimeout(() => {
+                        item.el.classList.remove('processing');
+                        item.el.classList.add('fade-out');
+                    }, 150);
+                }
+                checkAllDone();
+                uploadNext();
+            };
+
+            xhr.addEventListener('load', () => {
+                if (xhr.status < 200 || xhr.status >= 300) {
+                    finish(true);
                     return;
                 }
-
-                const index = uploadIndex;
-                uploadIndex++;
-                activeUploads++;
-
-                const activeFile = this.queuedFiles[index];
-
-                // Show the actual image thumbnail while uploading
-                if (activeFile.size <= 50 * 1024 * 1024 && activeFile.file.type.startsWith('image/')) {
-                    activeFile.thumbnail = URL.createObjectURL(activeFile.file);
+                try {
+                    const resp = JSON.parse(xhr.responseText);
+                    finish(!resp.uuid || !resp.ext);
+                } catch {
+                    finish(true);
                 }
+            });
 
-                const formData = new FormData();
-                formData.append('images', activeFile.file);
+            xhr.addEventListener('error', () => finish(true));
+            xhr.send(formData);
+        };
 
-                const xhr = new XMLHttpRequest();
-                xhr.open('POST', '/upload', true);
-
-                const match = document.cookie.match(new RegExp('(^| )csrf_token=([^;]+)'));
-                const csrfToken = match ? match[2] : null;
-                if (csrfToken) {
-                    xhr.setRequestHeader('X-CSRF-Token', csrfToken);
-                }
-
-                xhr.upload.addEventListener('progress', (e) => {
-                    if (e.lengthComputable && e.total > 0) {
-                        activeFile.progress = Math.min(100, Math.round((e.loaded / e.total) * 100));
-                    }
-                });
-
-                xhr.upload.addEventListener('load', () => {
-                    activeFile.progress = 100;
-                    activeFile.status = 'processing';
-                });
-
-                xhr.addEventListener('load', () => {
-                    activeUploads--;
-
-                    if (xhr.status < 200 || xhr.status >= 300) {
-                        activeFile.error = true;
-                        checkAllDone();
-                    } else {
-                        let uuid = null, ext = null;
-                        try {
-                            const resp = JSON.parse(xhr.responseText);
-                            uuid = resp.uuid;
-                            ext = resp.ext;
-                        } catch (e) { }
-
-                        if (!uuid || !ext) {
-                            activeFile.error = true;
-                        } else {
-                            activeFile.progress = 100;
-                            setTimeout(() => {
-                                activeFile.status = 'done'; // Triggers 'fade-out' class
-                            }, 150);
-                        }
-                        checkAllDone();
-                    }
-                    uploadNextFile();
-                });
-
-                xhr.addEventListener('error', () => {
-                    activeUploads--;
-                    activeFile.error = true;
-                    checkAllDone();
-                    uploadNextFile();
-                });
-
-                xhr.send(formData);
-            };
-
-            // Start parallel upload
-            const toStart = Math.min(maxConcurrentUploads, this.queuedFiles.length);
-            for (let i = 0; i < toStart; i++) {
-                uploadNextFile();
-            }
+        const initial = Math.min(maxConcurrent, queuedItems.length);
+        for (let i = 0; i < initial; i++) {
+            uploadNext();
         }
-    }));
-});
+    }
+
+    dropzone.addEventListener('click', () => fileInput.click());
+    dropzone.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            fileInput.click();
+        }
+    });
+    dropzone.addEventListener('dragenter', (e) => {
+        e.preventDefault();
+        dropzone.classList.add('dragover');
+    });
+    dropzone.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        dropzone.classList.add('dragover');
+    });
+    dropzone.addEventListener('dragleave', (e) => {
+        e.preventDefault();
+        dropzone.classList.remove('dragover');
+    });
+    dropzone.addEventListener('drop', (e) => {
+        e.preventDefault();
+        dropzone.classList.remove('dragover');
+        if (e.dataTransfer?.files) handleFiles(e.dataTransfer.files);
+    });
+
+    fileInput.addEventListener('change', () => {
+        if (fileInput.files) handleFiles(fileInput.files);
+        fileInput.value = '';
+    });
+
+    uploadBtn.addEventListener('click', startUpload);
+    syncView();
+})();
