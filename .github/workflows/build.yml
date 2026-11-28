@@ -1,4 +1,4 @@
-name: Build & Release (Linux ARM64)
+name: Build & Release (Linux ARM64 + x86_64)
 
 on:
   push:
@@ -15,9 +15,21 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build-linux-arm64:
-    name: Linux ARM64 (static musl)
-    runs-on: ubuntu-24.04-arm
+  build:
+    name: Build (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            zig_target: aarch64-linux-musl
+            file_grep: ARM aarch64
+          - arch: x86_64
+            runner: ubuntu-latest
+            zig_target: x86_64-linux-musl
+            file_grep: x86-64
+    runs-on: ${{ matrix.runner }}
     outputs:
       version: ${{ steps.verify.outputs.version }}
     steps:
@@ -34,8 +46,8 @@ jobs:
       - name: Run unit tests
         run: zig build test --summary all
 
-      - name: Build static ARM64 release binary
-        run: zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe -Dcpu=baseline
+      - name: Build static ${{ matrix.arch }} release binary
+        run: zig build -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe -Dcpu=baseline
 
       - name: Verify binary & resolve version
         id: verify
@@ -43,7 +55,7 @@ jobs:
           set -euo pipefail
           FILE_INFO="$(file zig-out/bin/tmunot)"
           echo "$FILE_INFO"
-          echo "$FILE_INFO" | grep -q "ARM aarch64"
+          echo "$FILE_INFO" | grep -q "${{ matrix.file_grep }}"
           echo "$FILE_INFO" | grep -q "statically linked"
           VERSION="$(./zig-out/bin/tmunot --version | awk '{print $2}')"
           echo "Built version: $VERSION"
@@ -53,31 +65,52 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          tar -C zig-out/bin -czf "dist/tmunot-linux-arm64.tar.gz" tmunot
-          (cd dist && sha256sum tmunot-linux-arm64.tar.gz > SHA256SUMS.txt)
+          tar -C zig-out/bin -czf "dist/tmunot-linux-${{ matrix.arch }}.tar.gz" tmunot
+          (cd dist && sha256sum "tmunot-linux-${{ matrix.arch }}.tar.gz" > "SHA256SUMS-${{ matrix.arch }}.txt")
           ls -lh dist/
-          cat dist/SHA256SUMS.txt
+          cat "dist/SHA256SUMS-${{ matrix.arch }}.txt"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tmunot-linux-arm64
+          name: tmunot-linux-${{ matrix.arch }}
           path: dist/*
           retention-days: 14
 
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: tmunot-linux-*
+          merge-multiple: true
+          path: release-dist
+
+      - name: Build combined checksums
+        run: |
+          set -euo pipefail
+          cd release-dist
+          rm -f SHA256SUMS-*.txt
+          sha256sum tmunot-linux-*.tar.gz > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
       - name: Publish GitHub Release
-        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ steps.verify.outputs.version }}
-          name: tmunot ${{ steps.verify.outputs.version }}
-          files: dist/*
+          tag_name: v${{ needs.build.outputs.version }}
+          name: tmunot ${{ needs.build.outputs.version }}
+          files: release-dist/*
           make_latest: true
           generate_release_notes: true
 
-  deploy:
-    name: Deploy to jlm.rus9n.com
-    needs: build-linux-arm64
+  deploy-jlm:
+    name: Deploy to jlm.rus9n.com (arm64)
+    needs: build
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     steps:
@@ -90,7 +123,7 @@ jobs:
       - name: Extract binary
         run: |
           set -euo pipefail
-          (cd dist && sha256sum -c SHA256SUMS.txt)
+          (cd dist && sha256sum -c SHA256SUMS-arm64.txt)
           tar -xzf dist/tmunot-linux-arm64.tar.gz -C dist
           chmod +x dist/tmunot
 
@@ -109,10 +142,58 @@ jobs:
           printf '%s\n' "$DEPLOY_HOST_KEY" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
 
-          scp -i ~/.ssh/id_deploy -o BatchMode=yes -o StrictHostKeyChecking=yes \
+          scp -i ~/.ssh/id_deploy -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes \
             dist/tmunot "${DEPLOY_USER}@${DEPLOY_HOST}:/tmp/tmunot.new"
 
-          ssh -i ~/.ssh/id_deploy -o BatchMode=yes -o StrictHostKeyChecking=yes \
+          ssh -i ~/.ssh/id_deploy -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes \
+            "${DEPLOY_USER}@${DEPLOY_HOST}" '
+              set -euo pipefail
+              sudo install -m 755 -o root -g root /tmp/tmunot.new /usr/local/bin/tmunot
+              rm -f /tmp/tmunot.new
+              sudo systemctl restart tmunot
+              sleep 1
+              sudo systemctl is-active --quiet tmunot
+              /usr/local/bin/tmunot --version
+            '
+
+  deploy-padre:
+    name: Deploy to padre.rus9n.com (x86_64)
+    needs: build
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download x86_64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tmunot-linux-x86_64
+          path: dist
+
+      - name: Extract binary
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS-x86_64.txt)
+          tar -xzf dist/tmunot-linux-x86_64.tar.gz -C dist
+          chmod +x dist/tmunot
+
+      - name: Deploy binary via SSH and restart systemd
+        env:
+          DEPLOY_HOST: ${{ secrets.PADRE_DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.PADRE_DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.PADRE_DEPLOY_SSH_KEY }}
+          DEPLOY_HOST_KEY: ${{ secrets.PADRE_DEPLOY_HOST_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$DEPLOY_HOST_KEY" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+          scp -i ~/.ssh/id_deploy -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes \
+            dist/tmunot "${DEPLOY_USER}@${DEPLOY_HOST}:/tmp/tmunot.new"
+
+          ssh -i ~/.ssh/id_deploy -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes \
             "${DEPLOY_USER}@${DEPLOY_HOST}" '
               set -euo pipefail
               sudo install -m 755 -o root -g root /tmp/tmunot.new /usr/local/bin/tmunot
