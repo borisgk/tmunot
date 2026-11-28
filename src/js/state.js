@@ -15,6 +15,17 @@ document.addEventListener('alpine:init', () => {
         },
         activeMenuPhoto: null,
         activePhoto: null,
+        regenVersions: {},
+
+        withRegenVersion(url) {
+            if (!url) return url;
+            const match = url.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+            if (match && this.regenVersions[match[1]]) {
+                const base = url.split('?')[0];
+                return `${base}?v=${this.regenVersions[match[1]]}`;
+            }
+            return url;
+        },
         
         toggleSelection(uuid) {
             const index = this.selectedPhotos.indexOf(uuid);
@@ -77,8 +88,9 @@ document.addEventListener('alpine:init', () => {
             currentIndex: -1
         },
         openLightbox(src) {
-            this.lightbox.src = src;
-            this.lightbox.isVideo = src.match(/\.(mp4|mov|m4v|webm|avi)$/i) !== null;
+            const versionedSrc = this.withRegenVersion(src);
+            this.lightbox.src = versionedSrc;
+            this.lightbox.isVideo = versionedSrc.split('?')[0].match(/\.(mp4|mov|m4v|webm|avi)$/i) !== null;
             
             if (!this.lightbox.isOpen) {
                 this.lightbox.items = this.getLightboxItems();
@@ -87,10 +99,10 @@ document.addEventListener('alpine:init', () => {
             this.lightbox.currentIndex = this.lightbox.items.findIndex(item => {
                 try {
                     const url1 = new URL(item, window.location.origin);
-                    const url2 = new URL(src, window.location.origin);
+                    const url2 = new URL(versionedSrc, window.location.origin);
                     return url1.pathname === url2.pathname;
                 } catch(e) {
-                    return item === src;
+                    return item === versionedSrc;
                 }
             });
             
@@ -301,8 +313,9 @@ document.addEventListener('alpine:init', () => {
                 });
                 if (res.ok) {
                     const data = await res.json();
-                    const ts = Date.now();
+                    const ts = data.version || Date.now();
                     for (const uuid of uuids) {
+                        this.regenVersions[uuid] = ts;
                         const card = document.querySelector(`[data-uuid="${uuid}"]`);
                         if (card) {
                             const img = card.querySelector('img');

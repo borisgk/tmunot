@@ -13,6 +13,7 @@ pub const PhotoRecord = struct {
     upload_date: []const u8,
     width: ?i32 = null,
     height: ?i32 = null,
+    version: i64 = 0,
 
     pub fn clone(self: PhotoRecord, allocator: std.mem.Allocator) !PhotoRecord {
         const uuid = try allocator.dupe(u8, self.uuid);
@@ -53,6 +54,7 @@ pub const PhotoRecord = struct {
             .upload_date = upload_date,
             .width = self.width,
             .height = self.height,
+            .version = self.version,
         };
     }
 
@@ -584,4 +586,21 @@ pub fn getPhotoDate(username: []const u8, uuid: []const u8, allocator: std.mem.A
     const photo = store.photos.get(uuid) orelse return null;
     const date_str = photo.shooting_date orelse photo.upload_date;
     return try allocator.dupe(u8, date_str);
+}
+
+pub fn bumpPhotoVersion(username: []const u8, uuid: []const u8, new_version: i64) !void {
+    const store = try core.getStore(username);
+    store.engine.writeLock();
+    defer store.engine.writeUnlock();
+
+    const existing = store.photos.get(uuid) orelse return;
+    var updated = existing;
+    updated.version = new_version;
+
+    var arena = std.heap.ArenaAllocator.init(store.allocator);
+    defer arena.deinit();
+    var aw: std.Io.Writer.Allocating = .init(arena.allocator());
+    try std.json.Stringify.value(updated, .{ .emit_null_optional_fields = false }, &aw.writer);
+
+    try store.commitWalAndApplyLocked(core.COL_PHOTOS, .update, aw.written());
 }

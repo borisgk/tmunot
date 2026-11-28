@@ -22,6 +22,7 @@ pub const OwnedPhotoRecord = struct {
     upload_date: []const u8,
     width: ?i32,
     height: ?i32,
+    version: i64 = 0,
 
     pub fn deinit(self: OwnedPhotoRecord, allocator: std.mem.Allocator) void {
         allocator.free(self.uuid);
@@ -142,6 +143,7 @@ pub fn pushInsertPhoto(record: photos_mod.PhotoRecord) !void {
         .upload_date   = try alloc.dupe(u8, record.upload_date),
         .width         = record.width,
         .height        = record.height,
+        .version       = record.version,
     };
 
     const node = try alloc.create(Node);
@@ -247,6 +249,7 @@ fn drainLoop(io: std.Io) void {
                         .upload_date   = owned.upload_date,
                         .width         = owned.width,
                         .height        = owned.height,
+                        .version       = owned.version,
                     };
 
                     // Import photos DB module to call insertPhoto

@@ -153,7 +153,7 @@ pub fn serveStaticFile(allocator: std.mem.Allocator, req: *std.http.Server.Reque
                 try req.respond("", .{
                     .status = .not_modified,
                     .extra_headers = &.{
-                        .{ .name = "Cache-Control", .value = "public, max-age=86400" },
+                        .{ .name = "Cache-Control", .value = "public, max-age=31536000, immutable" },
                         .{ .name = "ETag", .value = etag_val },
                     },
                 });
@@ -224,7 +224,7 @@ pub fn serveStaticFile(allocator: std.mem.Allocator, req: *std.http.Server.Reque
         var extra_headers_count: usize = 0;
         
         extra_headers_buf[extra_headers_count] = .{ .name = "Content-Type", .value = mime_type }; extra_headers_count += 1;
-        extra_headers_buf[extra_headers_count] = .{ .name = "Cache-Control", .value = "public, max-age=86400" }; extra_headers_count += 1;
+        extra_headers_buf[extra_headers_count] = .{ .name = "Cache-Control", .value = "public, max-age=31536000, immutable" }; extra_headers_count += 1;
         extra_headers_buf[extra_headers_count] = .{ .name = "ETag", .value = etag_val }; extra_headers_count += 1;
         extra_headers_buf[extra_headers_count] = .{ .name = "Accept-Ranges", .value = "bytes" }; extra_headers_count += 1;
 

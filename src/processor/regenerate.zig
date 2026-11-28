@@ -5,6 +5,7 @@ const db = @import("../db.zig");
 const exif = @import("../exif.zig");
 const imaging = @import("../imaging.zig");
 const video_meta = @import("../video_meta.zig");
+const util = @import("../util.zig");
 const media = @import("media.zig");
 
 extern "c" fn rename(old: [*c]const u8, new: [*c]const u8) c_int;
@@ -334,7 +335,11 @@ fn workerRun(ctx: WorkerContext) void {
 
         if (res) |outcome| {
             switch (outcome) {
-                .regenerated => _ = g_completed.fetchAdd(1, .acq_rel),
+                .regenerated => {
+                    const ver: i64 = @intFromFloat(util.getWallMillis());
+                    db.bumpPhotoVersion(item.username, item.uuid, ver) catch {};
+                    _ = g_completed.fetchAdd(1, .acq_rel);
+                },
                 .skipped => {
                     _ = g_skipped.fetchAdd(1, .acq_rel);
                     _ = g_completed.fetchAdd(1, .acq_rel);

@@ -5,6 +5,7 @@ const config_mod = @import("../config.zig");
 const exif_mod = @import("../exif.zig");
 const video_meta_mod = @import("../video_meta.zig");
 const regenerate_mod = @import("../processor/regenerate.zig");
+const util = @import("../util.zig");
 
 pub fn handleGetMetadata(req: *std.http.Server.Request, req_alloc: std.mem.Allocator, username: []const u8, target: []const u8) !void {
     const photo_uuid = target[12 .. target.len - 9];
@@ -320,6 +321,7 @@ pub fn handleRegeneratePhotos(req: *std.http.Server.Request, io: std.Io, req_all
     var regenerated: usize = 0;
     var skipped: usize = 0;
     var failed: usize = 0;
+    const new_version: i64 = @intFromFloat(util.getWallMillis());
 
     for (parsed.value.uuids) |uuid| {
         const trimmed = std.mem.trim(u8, uuid, " ");
@@ -341,7 +343,10 @@ pub fn handleRegeneratePhotos(req: *std.http.Server.Request, io: std.Io, req_all
             );
             if (res) |outcome| {
                 switch (outcome) {
-                    .regenerated => regenerated += 1,
+                    .regenerated => {
+                        db.bumpPhotoVersion(username, trimmed, new_version) catch {};
+                        regenerated += 1;
+                    },
                     .skipped => skipped += 1,
                 }
             } else |err| {
@@ -355,8 +360,8 @@ pub fn handleRegeneratePhotos(req: *std.http.Server.Request, io: std.Io, req_all
 
     const resp = try std.fmt.allocPrint(
         req_alloc,
-        "{{\"regenerated\":{d},\"skipped\":{d},\"failed\":{d}}}",
-        .{ regenerated, skipped, failed },
+        "{{\"regenerated\":{d},\"skipped\":{d},\"failed\":{d},\"version\":{d}}}",
+        .{ regenerated, skipped, failed, new_version },
     );
     try req.respond(resp, .{
         .extra_headers = &.{

@@ -54,14 +54,19 @@ pub fn renderMediaCard(writer: anytype, r: db.PhotoRecord, idx: usize) !void {
                      std.mem.eql(u8, r.extension, "avi");
 
     const shooting_date_str = r.shooting_date orelse "";
+    var ver_buf: [32]u8 = undefined;
+    const ver_q: []const u8 = if (r.version > 0)
+        std.fmt.bufPrint(&ver_buf, "?v={d}", .{r.version}) catch ""
+    else
+        "";
 
     if (is_video) {
         try writer.print(
             \\        <div class="card video-card" x-data="{{ hovered: false, noThumb: false }}" @mouseenter="hovered = true" @mouseleave="hovered = false" data-uuid="{s}" data-year="{s}" data-month="{s}" data-date="{s}" style="flex:{d:.4} 1 calc({d:.4} * var(--target-h));" 
             \\             :class="{{ 'selected': selectedPhotos.includes('{s}'), 'menu-open': activeMenuPhoto === '{s}' }}" 
-            \\             @click="selectedPhotos.length > 0 ? toggleSelection('{s}') : openLightbox('/previews/{s}.{s}')">
+            \\             @click="selectedPhotos.length > 0 ? toggleSelection('{s}') : openLightbox('/previews/{s}.{s}{s}')">
             \\            <template x-if="hovered">
-            \\                <video src="/hover_previews/{s}.mp4" autoplay loop muted playsinline @timeupdate="if ($el.currentTime >= 3) $el.currentTime = 0" style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; z-index: 1; border-radius: inherit; pointer-events: none;"></video>
+            \\                <video src="/hover_previews/{s}.mp4{s}" autoplay loop muted playsinline @timeupdate="if ($el.currentTime >= 3) $el.currentTime = 0" style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; z-index: 1; border-radius: inherit; pointer-events: none;"></video>
             \\            </template>
             \\            <template x-if="noThumb && !hovered">
             \\                <video src="/previews/{s}.{s}#t=0.1" preload="metadata" muted playsinline style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; border-radius: inherit; pointer-events: none;"></video>
@@ -75,8 +80,8 @@ pub fn renderMediaCard(writer: anytype, r: db.PhotoRecord, idx: usize) !void {
             \\            <div class="card-video-play-overlay">
             \\                <svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
             \\            </div>
-            \\            <img src="/thumbnails/{s}.{s}" x-show="!noThumb" @error="noThumb = true" alt="
-        , .{ r.uuid, ym.year, ym.month, shooting_date_str, ratio, ratio, r.uuid, r.uuid, r.uuid, r.uuid, r.extension, r.uuid, r.uuid, r.extension, r.uuid, r.uuid, r.uuid, r.extension });
+            \\            <img src="/thumbnails/{s}.{s}{s}" x-show="!noThumb" @error="noThumb = true" alt="
+        , .{ r.uuid, ym.year, ym.month, shooting_date_str, ratio, ratio, r.uuid, r.uuid, r.uuid, r.uuid, r.extension, ver_q, r.uuid, ver_q, r.uuid, r.extension, r.uuid, r.uuid, r.uuid, r.extension, ver_q });
 
         try writeEscapedHtml(writer, r.filename);
 
@@ -96,15 +101,15 @@ pub fn renderMediaCard(writer: anytype, r: db.PhotoRecord, idx: usize) !void {
         try writer.print(
             \\        <div class="card" data-uuid="{s}" data-year="{s}" data-month="{s}" data-date="{s}" style="flex:{d:.4} 1 calc({d:.4} * var(--target-h));" 
             \\             :class="{{ 'selected': selectedPhotos.includes('{s}'), 'menu-open': activeMenuPhoto === '{s}' }}" 
-            \\             @click="selectedPhotos.length > 0 ? toggleSelection('{s}') : openLightbox('/previews/{s}.{s}')">
+            \\             @click="selectedPhotos.length > 0 ? toggleSelection('{s}') : openLightbox('/previews/{s}.{s}{s}')">
             \\            <button class="card-overflow-btn" aria-label="More options" @click.stop.prevent="toggleMenu('{s}', $event)">
             \\                <svg viewBox="0 0 24 24"><path d="M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/></svg>
             \\            </button>
             \\            <div class="card-select-checkbox" @click.stop.prevent="toggleSelection('{s}')">
             \\                <svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41L9 16.17z"/></svg>
             \\            </div>
-            \\            <img src="/thumbnails/{s}.{s}" alt="
-        , .{ r.uuid, ym.year, ym.month, shooting_date_str, ratio, ratio, r.uuid, r.uuid, r.uuid, r.uuid, r.extension, r.uuid, r.uuid, r.uuid, r.extension });
+            \\            <img src="/thumbnails/{s}.{s}{s}" alt="
+        , .{ r.uuid, ym.year, ym.month, shooting_date_str, ratio, ratio, r.uuid, r.uuid, r.uuid, r.uuid, r.extension, ver_q, r.uuid, r.uuid, r.uuid, r.extension, ver_q });
 
         try writeEscapedHtml(writer, r.filename);
 
