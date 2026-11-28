@@ -18,6 +18,8 @@ jobs:
   build-linux-arm64:
     name: Linux ARM64 (static musl)
     runs-on: ubuntu-24.04-arm
+    outputs:
+      version: ${{ steps.verify.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -59,7 +61,7 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tmunot-linux-arm64-${{ steps.verify.outputs.version }}
+          name: tmunot-linux-arm64
           path: dist/*
           retention-days: 14
 
@@ -72,3 +74,51 @@ jobs:
           files: dist/*
           make_latest: true
           generate_release_notes: true
+
+  deploy:
+    name: Deploy to jlm.rus9n.com
+    needs: build-linux-arm64
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download ARM64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tmunot-linux-arm64
+          path: dist
+
+      - name: Extract binary
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          tar -xzf dist/tmunot-linux-arm64.tar.gz -C dist
+          chmod +x dist/tmunot
+
+      - name: Deploy binary via SSH and restart systemd
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST_KEY: ${{ secrets.DEPLOY_HOST_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$DEPLOY_HOST_KEY" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+          scp -i ~/.ssh/id_deploy -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            dist/tmunot "${DEPLOY_USER}@${DEPLOY_HOST}:/tmp/tmunot.new"
+
+          ssh -i ~/.ssh/id_deploy -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            "${DEPLOY_USER}@${DEPLOY_HOST}" '
+              set -euo pipefail
+              sudo install -m 755 -o root -g root /tmp/tmunot.new /usr/local/bin/tmunot
+              rm -f /tmp/tmunot.new
+              sudo systemctl restart tmunot
+              sleep 1
+              sudo systemctl is-active --quiet tmunot
+              /usr/local/bin/tmunot --version
+            '

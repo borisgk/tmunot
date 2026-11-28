@@ -1,0 +1,22 @@
+[Unit]
+Description=Tmunot Photo & Video Gallery
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tmunot
+Group=tmunot
+StateDirectory=tmunot
+ConfigurationDirectory=tmunot
+WorkingDirectory=/var/lib/tmunot
+ExecStart=/usr/local/bin/tmunot --config /etc/tmunot/config.json
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
