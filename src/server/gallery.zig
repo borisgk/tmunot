@@ -11,6 +11,7 @@ pub const generateSlabHtml = render.generateSlabHtml;
 pub const generateAlbumsHtml = render.generateAlbumsHtml;
 pub const generateAlbumDetailHtml = render.generateAlbumDetailHtml;
 pub const generateLoginHtml = render.generateLoginHtml;
+pub const UploadAlbumTarget = render.UploadAlbumTarget;
 pub const generateUploadHtml = render.generateUploadHtml;
 pub const generateUsersHtml = render.generateUsersHtml;
 

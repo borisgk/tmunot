@@ -9,6 +9,10 @@
     const itemTemplate = document.getElementById('staged-item-template');
     const errorEl = document.getElementById('error-message');
     const uploadBtn = document.getElementById('upload-btn');
+    const uploadContainer = document.querySelector('.upload-container');
+    const albumUuid = uploadContainer?.dataset.albumUuid || '';
+    const returnUrl = uploadContainer?.dataset.returnUrl || '/';
+    const uploadEndpoint = albumUuid ? `/upload?album=${encodeURIComponent(albumUuid)}` : '/upload';
 
     if (!dropzone || !fileInput || !stagedList || !itemTemplate || !uploadBtn) return;
 
@@ -139,9 +143,9 @@
             const errCount = queuedItems.filter((item) => item.error).length;
             if (errCount > 0) {
                 showError(`${errCount} file(s) failed to upload/process properly. Redirecting...`);
-                setTimeout(() => { window.location.href = '/'; }, 4000);
+                setTimeout(() => { window.location.href = returnUrl; }, 4000);
             } else {
-                setTimeout(() => { window.location.href = '/'; }, 1150);
+                setTimeout(() => { window.location.href = returnUrl; }, 1150);
             }
         };
 
@@ -159,7 +163,7 @@
             formData.append('images', item.file);
 
             const xhr = new XMLHttpRequest();
-            xhr.open('POST', '/upload', true);
+            xhr.open('POST', uploadEndpoint, true);
             const csrfToken = getCsrfToken();
             if (csrfToken) {
                 xhr.setRequestHeader('X-CSRF-Token', csrfToken);

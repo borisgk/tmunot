@@ -60,6 +60,15 @@ fn respondJson(req: *std.http.Server.Request, body: []const u8, refreshed_auth_c
     }
 }
 
+fn addPhotoToTargetAlbum(user: []const u8, album_uuid: []const u8, photo_uuid: []const u8, added_at: []const u8) !void {
+    std.debug.print("[ALBUM-ADD] Inserting photo '{s}' into album '{s}' for user '{s}'\n", .{ photo_uuid, album_uuid, user });
+    try db.insertAlbumPhoto(user, .{
+        .album_uuid = album_uuid,
+        .photo_uuid = photo_uuid,
+        .added_at = added_at,
+    });
+}
+
 pub fn handleUpload(
     req: *std.http.Server.Request,
     io: std.Io,
@@ -69,6 +78,7 @@ pub fn handleUpload(
     username: ?[]const u8,
     multipart_boundary: []const u8,
     refreshed_auth_cookie: ?[]const u8,
+    target_album_uuid: ?[]const u8,
 ) !void {
     if (!is_authenticated or username == null) {
         std.debug.print("Rejected POST /upload: 401 Unauthorized (missing or expired session token)\n", .{});
@@ -76,13 +86,21 @@ pub fn handleUpload(
         return;
     }
 
+    const user = try req_alloc.dupe(u8, username.?);
+
+    if (target_album_uuid) |album_uuid| {
+        if (album_uuid.len != 36 or (try db.getAlbum(user, album_uuid, req_alloc)) == null) {
+            std.debug.print("Rejected POST /upload (user '{s}'): 404 Target album '{s}' not found\n", .{ user, album_uuid });
+            try req.respond("Album Not Found", .{ .status = .not_found });
+            return;
+        }
+    }
+
     if (multipart_boundary.len == 0) {
-        std.debug.print("Rejected POST /upload (user '{s}'): 400 Missing multipart boundary\n", .{username.?});
+        std.debug.print("Rejected POST /upload (user '{s}'): 400 Missing multipart boundary\n", .{user});
         try req.respond("Missing multipart boundary", .{ .status = .bad_request });
         return;
     }
-
-    const user = try req_alloc.dupe(u8, username.?);
 
     // Read the multipart body (allowing up to 500MB)
     var buf: [1024]u8 = undefined;
@@ -142,11 +160,19 @@ pub fn handleUpload(
         return;
     };
 
-    // 3. Content-hash deduplication before writing anything to disk
+    // 3. Resolve upload timestamp & content-hash deduplication before writing anything to disk
+    const current_time = try getCurrentDateTime(req_alloc);
     const sha256_arr = storage.sha256Hex(file_content);
     const sha256_slice: []const u8 = &sha256_arr;
     if (try db.findPhotoBySha256(user, sha256_slice, req_alloc)) |existing| {
         std.debug.print("Duplicate upload skipped for user '{s}': matches {s} ({s})\n", .{ user, existing.uuid, clean_filename });
+        if (target_album_uuid) |album_uuid| {
+            addPhotoToTargetAlbum(user, album_uuid, existing.uuid, current_time.iso_str) catch |err| {
+                std.debug.print("[ALBUM-ADD] ERROR: Failed to add duplicate photo '{s}' to album '{s}': {}\n", .{ existing.uuid, album_uuid, err });
+                try req.respond("Internal Server Error", .{ .status = .internal_server_error });
+                return;
+            };
+        }
         const dup_resp = try std.fmt.allocPrint(req_alloc,
             "{{\"status\":\"duplicate\",\"uuid\":\"{s}\",\"ext\":\"{s}\"}}",
             .{ existing.uuid, existing.extension },
@@ -155,8 +181,7 @@ pub fn handleUpload(
         return;
     }
 
-    // 4. Resolve upload timestamp & generate time-ordered UUIDv7
-    const current_time = try getCurrentDateTime(req_alloc);
+    // 4. Generate time-ordered UUIDv7
     const uuid = try storage.generateUuidV7(req_alloc, io);
     logger.logEvent(uuid, "file received", t_received, t_received);
 
@@ -238,6 +263,14 @@ pub fn handleUpload(
 
     while (processor.isJobActive(uuid)) {
         try io.sleep(std.Io.Duration.fromMilliseconds(250), .awake);
+    }
+
+    if (target_album_uuid) |album_uuid| {
+        addPhotoToTargetAlbum(user, album_uuid, uuid, current_time.iso_str) catch |err| {
+            std.debug.print("[ALBUM-ADD] ERROR: Failed to add photo '{s}' to album '{s}': {}\n", .{ uuid, album_uuid, err });
+            try req.respond("Internal Server Error", .{ .status = .internal_server_error });
+            return;
+        };
     }
 
     const response_body = try std.fmt.allocPrint(req_alloc,

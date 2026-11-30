@@ -329,6 +329,9 @@ pub fn generateAlbumDetailHtml(allocator: std.mem.Allocator, username: []const u
 
     try writer.writeAll(templates.gallery_lightbox);
     try templates.renderSharedModals(writer);
+    try writer.writeAll("    <a href=\"/upload?album=");
+    try templates.writeEscapedHtml(writer, album_uuid);
+    try writer.writeAll("\" class=\"md-fab\" title=\"Upload to Album\" aria-label=\"Upload to Album\">+</a>\n");
     try writer.writeAll(templates.album_detail_footer);
 
     return try aw.toOwnedSlice();
@@ -345,13 +348,15 @@ pub fn generateLoginHtml(allocator: std.mem.Allocator, csrf_token: []const u8, e
     return try aw.toOwnedSlice();
 }
 
-pub fn generateUploadHtml(allocator: std.mem.Allocator) ![]u8 {
+pub const UploadAlbumTarget = templates.UploadAlbumTarget;
+
+pub fn generateUploadHtml(allocator: std.mem.Allocator, album: ?UploadAlbumTarget) ![]u8 {
     _ = allocator;
     var aw = std.Io.Writer.Allocating.init(std.heap.page_allocator);
     errdefer aw.deinit();
     const writer = &aw.writer;
 
-    try templates.renderUploadHtml(writer);
+    try templates.renderUploadHtml(writer, album);
 
     return try aw.toOwnedSlice();
 }

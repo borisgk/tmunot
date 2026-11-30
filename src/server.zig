@@ -533,7 +533,7 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
         return;
     }
 
-    if (req.head.method == .GET and std.mem.eql(u8, target, "/upload")) {
+    if (req.head.method == .GET and (std.mem.eql(u8, target, "/upload") or std.mem.startsWith(u8, target, "/upload?"))) {
         if (!is_authenticated or username == null) {
             try req.respond("", .{
                 .status = .see_other,
@@ -544,8 +544,24 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
             return;
         }
 
-        const html = try server_gallery.generateUploadHtml(req_alloc);
-        defer req_alloc.free(html);
+        var album_target: ?server_gallery.UploadAlbumTarget = null;
+        if (try getQueryParam(req_alloc, target, "album")) |album_uuid| {
+            if (album_uuid.len != 36) {
+                try req.respond("Album Not Found", .{ .status = .not_found });
+                return;
+            }
+            const album_rec = (try db.getAlbum(username.?, album_uuid, req_alloc)) orelse {
+                try req.respond("Album Not Found", .{ .status = .not_found });
+                return;
+            };
+            album_target = .{
+                .uuid = album_rec.uuid,
+                .name = album_rec.name,
+            };
+        }
+
+        const html = try server_gallery.generateUploadHtml(req_alloc, album_target);
+        defer std.heap.page_allocator.free(html);
         try respondWithCookies(
             req,
             req_alloc,
@@ -586,8 +602,9 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
         }
     }
 
-    if (req.head.method == .POST and std.mem.eql(u8, target, "/upload")) {
-        try server_upload.handleUpload(req, io, req_alloc, config, is_authenticated, username, multipart_boundary, refreshed_auth_cookie);
+    if (req.head.method == .POST and (std.mem.eql(u8, target, "/upload") or std.mem.startsWith(u8, target, "/upload?"))) {
+        const target_album_uuid = try getQueryParam(req_alloc, target, "album");
+        try server_upload.handleUpload(req, io, req_alloc, config, is_authenticated, username, multipart_boundary, refreshed_auth_cookie, target_album_uuid);
         return;
     }
 

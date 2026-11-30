@@ -365,7 +365,12 @@ pub fn renderPreloadTag(writer: anytype, uuid: []const u8, version: i64) !void {
     }
 }
 
-pub fn renderUploadHtml(writer: anytype) !void {
+pub const UploadAlbumTarget = struct {
+    uuid: []const u8,
+    name: []const u8,
+};
+
+pub fn renderUploadHtml(writer: anytype, album: ?UploadAlbumTarget) !void {
     try writer.writeAll(
         \\<!DOCTYPE html>
         \\<html lang="en">
@@ -379,9 +384,31 @@ pub fn renderUploadHtml(writer: anytype) !void {
         \\</head>
         \\
         \\<body class="gallery-body">
-        \\    <div class="upload-container">
+        \\    <div class="upload-container"
+    );
+    if (album) |a| {
+        try writer.writeAll(" data-album-uuid=\"");
+        try writeEscapedHtml(writer, a.uuid);
+        try writer.writeAll("\" data-return-url=\"/albums/");
+        try writeEscapedHtml(writer, a.uuid);
+        try writer.writeAll("\"");
+    } else {
+        try writer.writeAll(" data-return-url=\"/\"");
+    }
+    try writer.writeAll(
+        \\>
         \\        <h2 style="display: flex; align-items: baseline; justify-content: center;">Upload Media</h2>
-        \\        <p class="subtitle">Select or drag and drop your files to upload them to the gallery</p>
+        \\        <p class="subtitle">
+    );
+    if (album) |a| {
+        try writer.writeAll("Select or drag and drop your files to upload them to album &ldquo;");
+        try writeEscapedHtml(writer, a.name);
+        try writer.writeAll("&rdquo;");
+    } else {
+        try writer.writeAll("Select or drag and drop your files to upload them to the gallery");
+    }
+    try writer.writeAll(
+        \\</p>
         \\
         \\        <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Select or drop media files">
         \\            <svg viewBox="0 0 24 24">
@@ -417,7 +444,16 @@ pub fn renderUploadHtml(writer: anytype) !void {
         \\        <div class="error-message" id="error-message" style="margin-bottom: 1.5rem; text-align: center;" hidden></div>
         \\
         \\        <div class="upload-actions">
-        \\            <a href="/" class="secondary-btn">Cancel</a>
+        \\            <a href="
+    );
+    if (album) |a| {
+        try writer.writeAll("/albums/");
+        try writeEscapedHtml(writer, a.uuid);
+    } else {
+        try writer.writeAll("/");
+    }
+    try writer.writeAll(
+        \\" class="secondary-btn">Cancel</a>
         \\            <button type="button" id="upload-btn" class="primary-btn" disabled>Upload</button>
         \\        </div>
         \\    </div>
