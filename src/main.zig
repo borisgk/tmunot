@@ -278,6 +278,7 @@ test {
     _ = @import("imaging/imaging_test.zig");
     _ = @import("processor/regenerate.zig");
     _ = @import("server/gallery/render.zig");
+    _ = @import("server/photos.zig");
     _ = storage;
     _ = migrate_storage;
 }

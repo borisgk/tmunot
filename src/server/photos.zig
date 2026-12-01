@@ -113,6 +113,46 @@ pub fn handleGetPhotoDate(req: *std.http.Server.Request, req_alloc: std.mem.Allo
     try req.respond("Bad Request", .{ .status = .bad_request });
 }
 
+const ParsedDate = struct {
+    year: []const u8,
+    month: []const u8,
+    day: []const u8,
+    shooting_date: []u8,
+};
+
+fn isDigits(slice: []const u8) bool {
+    for (slice) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+    return true;
+}
+
+/// Parses HTML datetime-local / ISO-like date strings:
+/// - "YYYY-MM-DDTHH:MM" (or with space) -> "YYYY-MM-DD HH:MM:00"
+/// - "YYYY-MM-DDTHH:MM:SS..." (or with space) -> "YYYY-MM-DD HH:MM:SS"
+fn parseChangeDate(allocator: std.mem.Allocator, raw: []const u8) !?ParsedDate {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len != 16 and s.len < 19) return null;
+    if (s[4] != '-' or s[7] != '-' or (s[10] != 'T' and s[10] != ' ') or s[13] != ':') return null;
+    if (!isDigits(s[0..4]) or !isDigits(s[5..7]) or !isDigits(s[8..10]) or !isDigits(s[11..13]) or !isDigits(s[14..16])) {
+        return null;
+    }
+
+    const shooting_date = if (s.len == 16)
+        try std.fmt.allocPrint(allocator, "{s} {s}:00", .{ s[0..10], s[11..16] })
+    else blk: {
+        if (s[16] != ':' or !isDigits(s[17..19])) return null;
+        break :blk try std.fmt.allocPrint(allocator, "{s} {s}", .{ s[0..10], s[11..19] });
+    };
+
+    return ParsedDate{
+        .year = s[0..4],
+        .month = s[5..7],
+        .day = s[8..10],
+        .shooting_date = shooting_date,
+    };
+}
+
 pub fn handleChangeDate(req: *std.http.Server.Request, io: std.Io, req_alloc: std.mem.Allocator, username: []const u8, target: []const u8, config: config_mod.Config) !void {
     const raw_photo_uuid = target[12 .. target.len - 5];
     if (raw_photo_uuid.len == 36) {
@@ -142,17 +182,16 @@ pub fn handleChangeDate(req: *std.http.Server.Request, io: std.Io, req_alloc: st
         };
         defer parsed.deinit();
 
-        const new_date_str = parsed.value.date;
-        if (new_date_str.len < 19) {
+        const parsed_date = (try parseChangeDate(req_alloc, parsed.value.date)) orelse {
             try req.respond("Bad Request: invalid date", .{ .status = .bad_request });
             return;
-        }
+        };
+        defer req_alloc.free(parsed_date.shooting_date);
 
-        const new_year = new_date_str[0..4];
-        const new_month = new_date_str[5..7];
-        const new_day = new_date_str[8..10];
-        const new_shooting_date = try std.fmt.allocPrint(req_alloc, "{s} {s}", .{ new_date_str[0..10], new_date_str[11..19] });
-        defer req_alloc.free(new_shooting_date);
+        const new_year = parsed_date.year;
+        const new_month = parsed_date.month;
+        const new_day = parsed_date.day;
+        const new_shooting_date = parsed_date.shooting_date;
 
         if (try db.getPhotoLocationForUser(username, photo_uuid, req_alloc)) |loc| {
             if (!std.mem.eql(u8, loc.username, username)) {
@@ -370,5 +409,33 @@ pub fn handleRegeneratePhotos(req: *std.http.Server.Request, io: std.Io, req_all
             .{ .name = "content-type", .value = "application/json" },
         },
     });
+}
+
+test "parseChangeDate handles 16-char datetime-local and 19-char timestamps" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // Browser omits :00 when seconds == 0
+    const d16 = (try parseChangeDate(alloc, "2026-02-21T14:30")) orelse return error.TestUnexpectedResult;
+    defer alloc.free(d16.shooting_date);
+    try testing.expectEqualStrings("2026", d16.year);
+    try testing.expectEqualStrings("02", d16.month);
+    try testing.expectEqualStrings("21", d16.day);
+    try testing.expectEqualStrings("2026-02-21 14:30:00", d16.shooting_date);
+
+    // Full seconds with T or space
+    const d19 = (try parseChangeDate(alloc, "2026-02-21T14:30:45")) orelse return error.TestUnexpectedResult;
+    defer alloc.free(d19.shooting_date);
+    try testing.expectEqualStrings("2026-02-21 14:30:45", d19.shooting_date);
+
+    const d_space = (try parseChangeDate(alloc, "2026-02-21 08:05:09")) orelse return error.TestUnexpectedResult;
+    defer alloc.free(d_space.shooting_date);
+    try testing.expectEqualStrings("2026-02-21 08:05:09", d_space.shooting_date);
+
+    // Invalid inputs rejected
+    try testing.expect((try parseChangeDate(alloc, "2026-02-21")) == null);
+    try testing.expect((try parseChangeDate(alloc, "2026-02-21T14:30:")) == null);
+    try testing.expect((try parseChangeDate(alloc, "2026/02/21T14:30")) == null);
+    try testing.expect((try parseChangeDate(alloc, "xxxx-02-21T14:30")) == null);
 }
 
