@@ -1382,7 +1382,9 @@ pub const gallery_lightbox =
     \\
     \\    <dialog id="lightbox" class="lightbox-dialog" closedby="any" aria-label="Media preview">
     \\        <div class="loader" aria-hidden="true"></div>
-    \\        <button type="button" class="close-btn" data-dialog-close aria-label="Close" autofocus>&times;</button>
+    \\        <button type="button" class="close-btn" data-dialog-close aria-label="Close">
+    \\            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+    \\        </button>
     \\        <button type="button" id="lightbox-prev" class="lightbox-arrow left" aria-label="Previous">
     \\            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
     \\        </button>
