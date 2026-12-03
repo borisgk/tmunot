@@ -8,6 +8,7 @@ pub const CliOverrides = struct {
     listen_addr: ?[]const u8 = null,
     port: ?u16 = null,
     insecure_cookies: bool = false,
+    read_only: bool = false,
 };
 
 const RawConfig = struct {
@@ -19,6 +20,7 @@ const RawConfig = struct {
     preview_max_size: ?i32 = null,
     thumbnail_max_size: ?i32 = null,
     secure_cookies: ?bool = null,
+    read_only: ?bool = null,
     db_dir: ?[]const u8 = null,
     avatars_dir: ?[]const u8 = null,
     previews_dir: ?[]const u8 = null,
@@ -38,6 +40,7 @@ pub const Config = struct {
     preview_max_size: i32,
     thumbnail_max_size: i32,
     secure_cookies: bool,
+    read_only: bool = false,
     db_dir: []const u8,
     avatars_dir: []const u8,
     previews_dir: []const u8,
@@ -138,6 +141,7 @@ fn resolveConfig(allocator: std.mem.Allocator, raw: RawConfig, overrides: CliOve
         .preview_max_size = preview_max_size,
         .thumbnail_max_size = thumbnail_max_size,
         .secure_cookies = if (overrides.insecure_cookies) false else (raw.secure_cookies orelse true),
+        .read_only = if (overrides.read_only) true else (raw.read_only orelse false),
         .db_dir = db_dir,
         .avatars_dir = avatars_dir,
         .previews_dir = previews_dir,

@@ -251,6 +251,11 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
     if (handled_static) return;
 
     if (req.head.method == .POST or req.head.method == .PUT or req.head.method == .DELETE or req.head.method == .PATCH) {
+        if (config.read_only and !std.mem.eql(u8, target, "/login") and !std.mem.eql(u8, target, "/logout")) {
+            std.debug.print("Rejected {s} {s}: 403 Read-only mirror instance\n", .{ @tagName(req.head.method), target });
+            try req.respond("Read-only mirror instance", .{ .status = .forbidden });
+            return;
+        }
         if (!std.mem.eql(u8, target, "/login")) {
             if (cookie_csrf.len == 0 or !std.mem.eql(u8, cookie_csrf, header_csrf)) {
                 std.debug.print("Rejected {s} {s}: 403 CSRF token mismatch (cookie_present={}, header_present={})\n", .{
@@ -534,7 +539,7 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
     }
 
     if (req.head.method == .GET and (std.mem.eql(u8, target, "/upload") or std.mem.startsWith(u8, target, "/upload?"))) {
-        if (!is_authenticated or username == null) {
+        if (!is_authenticated or username == null or config.read_only) {
             try req.respond("", .{
                 .status = .see_other,
                 .extra_headers = &.{

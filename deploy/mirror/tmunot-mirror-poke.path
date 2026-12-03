@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch tmunot DB snapshots and trigger mirror sync on secondary server
+
+[Path]
+PathChanged=/var/lib/tmunot/db
+Unit=tmunot-mirror-poke.service
+
+[Install]
+WantedBy=multi-user.target

@@ -1439,5 +1439,43 @@ body.selection-mode .filter-select-container {
     }
 }
 
+/* Read-only mirror mode */
+body.read-only-mode .md-top-app-bar__title::after {
+    content: "Mirror";
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    margin-left: 8px;
+    border-radius: 12px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    background: var(--md-sys-color-secondary-container, rgba(128, 128, 128, 0.2));
+    color: var(--md-sys-color-on-secondary-container, inherit);
+    vertical-align: middle;
+}
+
+body.read-only-mode .md-fab,
+body.read-only-mode .select-checkbox,
+body.read-only-mode .when-selecting,
+body.read-only-mode [data-action="delete"],
+body.read-only-mode [data-action="change-date"],
+body.read-only-mode [data-action="add-to-album"],
+body.read-only-mode [data-action="remove-from-album"],
+body.read-only-mode [data-action="refresh-metadata"],
+body.read-only-mode [data-action="regenerate"],
+body.read-only-mode [data-action="create-album"],
+body.read-only-mode [data-user-action],
+body.read-only-mode #btn-refresh-metadata,
+body.read-only-mode #btn-regen-missing,
+body.read-only-mode #btn-regen-all,
+body.read-only-mode #btn-migrate-storage,
+body.read-only-mode #fab-add-user,
+body.read-only-mode #create-album-btn,
+body.read-only-mode #btn-edit-profile {
+    display: none !important;
+}
+
 
 

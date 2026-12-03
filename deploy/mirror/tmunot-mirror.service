@@ -1,0 +1,13 @@
+[Unit]
+Description=Sync tmunot mirror data from primary server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=tmunot
+Group=tmunot
+ExecStart=/usr/local/bin/tmunot-mirror-sync.sh
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6

@@ -52,6 +52,8 @@ const UsersStore = struct {
     wal_path: []u8,
     engine: zembed.Engine,
     users: zembed.Table(UserRecord, .{ .primary_key = "username", .auto_increment = false }),
+    last_snap_mtime_ns: i96 = 0,
+    last_snap_size: u64 = 0,
 
     fn init(allocator: std.mem.Allocator, io: std.Io, db_dir: []const u8) !*UsersStore {
         std.Io.Dir.cwd().createDirPath(io, db_dir) catch {};
@@ -116,6 +118,10 @@ const UsersStore = struct {
             for (parsed.value.users) |u| {
                 _ = try self.users.insert(u);
             }
+            if (std.Io.Dir.cwd().statFile(self.io, self.snapshot_path, .{})) |st| {
+                self.last_snap_mtime_ns = st.mtime.nanoseconds;
+                self.last_snap_size = st.size;
+            } else |_| {}
         }
 
         const replayed = try zembed.WalReader.replay(self.allocator, self.io, self.wal_path, self, applyWalRecord);
@@ -214,6 +220,38 @@ pub fn flushUsersIfDirty() !bool {
         }
     }
     return false;
+}
+
+pub fn reloadUsersIfChanged() bool {
+    const store = global_users_store orelse return false;
+    const st = std.Io.Dir.cwd().statFile(store.io, store.snapshot_path, .{}) catch return false;
+    if (st.mtime.nanoseconds == store.last_snap_mtime_ns and st.size == store.last_snap_size) {
+        return false;
+    }
+
+    const snap_bytes = (store.engine.loadSnapshot(MAX_SNAPSHOT_BYTES) catch return false) orelse return false;
+    defer store.allocator.free(snap_bytes);
+
+    var arena = std.heap.ArenaAllocator.init(store.allocator);
+    defer arena.deinit();
+
+    const parsed = std.json.parseFromSlice(UsersSnapshot, arena.allocator(), snap_bytes, .{
+        .ignore_unknown_fields = true,
+    }) catch return false;
+
+    store.engine.writeLock();
+    defer store.engine.writeUnlock();
+
+    store.users.deinit();
+    store.users = zembed.Table(UserRecord, .{ .primary_key = "username", .auto_increment = false }).init(store.allocator);
+    for (parsed.value.users) |u| {
+        _ = store.users.insert(u) catch continue;
+    }
+
+    store.last_snap_mtime_ns = st.mtime.nanoseconds;
+    store.last_snap_size = st.size;
+    std.debug.print("[zembed] hot-reloaded users.snap.json ({d} users)\n", .{parsed.value.users.len});
+    return true;
 }
 
 pub fn insertUser(username: []const u8, password_hash: []const u8, real_name: []const u8, is_admin: bool, avatar_ext: ?[]const u8) !void {

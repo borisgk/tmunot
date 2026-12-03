@@ -1,4 +1,21 @@
 const std = @import("std");
+
+pub var read_only_mode: bool = false;
+
+pub fn writeTemplateWithReadOnly(writer: anytype, html: []const u8) !void {
+    if (!read_only_mode) {
+        try writer.writeAll(html);
+        return;
+    }
+    const needle = "<body class=\"gallery-body\">";
+    if (std.mem.indexOf(u8, html, needle)) |idx| {
+        try writer.writeAll(html[0..idx]);
+        try writer.writeAll("<body class=\"gallery-body read-only-mode\">");
+        try writer.writeAll(html[idx + needle.len ..]);
+    } else {
+        try writer.writeAll(html);
+    }
+}
 const db = @import("../../db.zig");
 const storage = @import("../../storage.zig");
 
@@ -507,7 +524,7 @@ pub fn renderLoginHtml(writer: anytype, csrf_token: []const u8, error_message: [
 }
 
 pub fn renderUsersHtml(writer: anytype) !void {
-    try writer.writeAll(
+    try writeTemplateWithReadOnly(writer,
         \\<!DOCTYPE html>
         \\<html lang="en">
         \\<head>
@@ -806,7 +823,7 @@ pub fn renderUsersHtml(writer: anytype) !void {
 }
 
 pub fn renderAdminStatsHtml(writer: anytype) !void {
-    try writer.writeAll(
+    try writeTemplateWithReadOnly(writer,
         \\<!DOCTYPE html>
         \\<html lang="en">
         \\<head>

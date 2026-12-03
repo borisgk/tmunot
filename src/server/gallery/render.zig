@@ -200,7 +200,7 @@ pub fn generateGalleryHtml(
         try templates.renderPreloadTag(writer, first_photo.uuid, first_photo.version);
     }
 
-    try writer.writeAll(templates.gallery_body_top);
+    try templates.writeTemplateWithReadOnly(writer, templates.gallery_body_top);
 
     const years_list = try db.getUserPhotoYears(username, alloc);
     try templates.renderFilterSelect(writer, years_list, year_filter);
@@ -248,7 +248,7 @@ pub fn generateAlbumsHtml(allocator: std.mem.Allocator, username: []const u8) ![
         }
     }
 
-    try writer.writeAll(templates.albums_body_top);
+    try templates.writeTemplateWithReadOnly(writer, templates.albums_body_top);
 
     const user_opt = try db.getUser(username, alloc);
     const is_admin = if (user_opt) |u| u.is_admin else false;
@@ -298,7 +298,7 @@ pub fn generateAlbumDetailHtml(allocator: std.mem.Allocator, username: []const u
         try templates.renderPreloadTag(writer, first_photo.uuid, first_photo.version);
     }
 
-    try writer.writeAll(templates.album_detail_body_top);
+    try templates.writeTemplateWithReadOnly(writer, templates.album_detail_body_top);
     try templates.writeEscapedHtml(writer, album.name);
     try writer.writeAll(templates.album_detail_body_title_end);
 

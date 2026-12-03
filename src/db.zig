@@ -20,6 +20,13 @@ pub fn flushAllIfDirty() usize {
     return count;
 }
 
+pub fn reloadAllIfChanged() usize {
+    var count: usize = 0;
+    if (users.reloadUsersIfChanged()) count += 1;
+    count += core.reloadAllUserStoresIfChanged();
+    return count;
+}
+
 // From photos
 pub const PhotoRecord = photos.PhotoRecord;
 pub const PhotoExifRecord = photos.PhotoExifRecord;

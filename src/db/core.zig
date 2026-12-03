@@ -42,6 +42,8 @@ pub const UserStore = struct {
     // Secondary in-memory indexes for O(1) album counts, album photo lists, and photo delete cascades.
     album_to_photos: std.StringHashMap(std.StringHashMap(void)),
     photo_to_albums: std.StringHashMap(std.StringHashMap(void)),
+    last_snap_mtime_ns: i96 = 0,
+    last_snap_size: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, db_dir: []const u8, username: []const u8) !*UserStore {
         const username_dup = try allocator.dupe(u8, username);
@@ -278,6 +280,10 @@ pub const UserStore = struct {
                 });
                 try self.indexAlbumPhoto(ap.album_uuid, ap.photo_uuid);
             }
+            if (std.Io.Dir.cwd().statFile(self.io, self.snapshot_path, .{})) |st| {
+                self.last_snap_mtime_ns = st.mtime.nanoseconds;
+                self.last_snap_size = st.size;
+            } else |_| {}
         }
 
         const replayed = try zembed.WalReader.replay(self.allocator, self.io, self.wal_path, self, applyWalRecord);
@@ -287,6 +293,77 @@ pub const UserStore = struct {
         if (self.engine.shouldCompact()) {
             try self.flushSnapshotLocked();
         }
+    }
+
+    /// Hot-reloads this user's in-memory tables from `<username>.snap.json` if the file
+    /// on disk has changed (mtime or size). Used in read_only mirror mode so rsync updates
+    /// become visible immediately without restarting the server.
+    pub fn reloadFromSnapshotIfChanged(self: *UserStore) bool {
+        const st = std.Io.Dir.cwd().statFile(self.io, self.snapshot_path, .{}) catch return false;
+        if (st.mtime.nanoseconds == self.last_snap_mtime_ns and st.size == self.last_snap_size) {
+            return false;
+        }
+
+        const snap_bytes = (self.engine.loadSnapshot(MAX_SNAPSHOT_BYTES) catch |err| {
+            std.debug.print("[zembed] mirror reload failed to read {s}: {}\n", .{ self.snapshot_path, err });
+            return false;
+        }) orelse return false;
+        defer self.allocator.free(snap_bytes);
+
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const parsed = std.json.parseFromSlice(UserSnapshot, a, snap_bytes, .{
+            .ignore_unknown_fields = true,
+        }) catch |err| {
+            std.debug.print("[zembed] mirror reload failed to parse {s}: {}\n", .{ self.snapshot_path, err });
+            return false;
+        };
+
+        self.engine.writeLock();
+        defer self.engine.writeUnlock();
+
+        self.deinitTablesOnly();
+        self.photos = zembed.Table(photos_mod.PhotoRecord, .{ .primary_key = "uuid", .auto_increment = false }).init(self.allocator);
+        self.photo_exif = zembed.Table(photos_mod.PhotoExifRecord, .{ .primary_key = "uuid", .auto_increment = false }).init(self.allocator);
+        self.video_metadata = zembed.Table(photos_mod.VideoMetadataRecord, .{ .primary_key = "uuid", .auto_increment = false }).init(self.allocator);
+        self.albums = zembed.Table(albums_mod.StoredAlbumRecord, .{ .primary_key = "uuid", .auto_increment = false }).init(self.allocator);
+        self.album_photos = zembed.Table(albums_mod.StoredAlbumPhoto, .{ .primary_key = "key", .auto_increment = false }).init(self.allocator);
+        self.album_to_photos = std.StringHashMap(std.StringHashMap(void)).init(self.allocator);
+        self.photo_to_albums = std.StringHashMap(std.StringHashMap(void)).init(self.allocator);
+
+        for (parsed.value.photos) |p| {
+            _ = self.photos.insert(p) catch continue;
+        }
+        for (parsed.value.photo_exif) |e| {
+            _ = self.photo_exif.insert(e) catch continue;
+        }
+        for (parsed.value.video_metadata) |v| {
+            _ = self.video_metadata.insert(v) catch continue;
+        }
+        for (parsed.value.albums) |alb| {
+            _ = self.albums.insert(alb) catch continue;
+        }
+        for (parsed.value.album_photos) |ap| {
+            const key = std.fmt.allocPrint(a, "{s}:{s}", .{ ap.album_uuid, ap.photo_uuid }) catch continue;
+            _ = self.album_photos.insert(.{
+                .key = key,
+                .album_uuid = ap.album_uuid,
+                .photo_uuid = ap.photo_uuid,
+                .added_at = ap.added_at,
+            }) catch continue;
+            self.indexAlbumPhoto(ap.album_uuid, ap.photo_uuid) catch continue;
+        }
+
+        self.last_snap_mtime_ns = st.mtime.nanoseconds;
+        self.last_snap_size = st.size;
+        std.debug.print("[zembed] hot-reloaded {s}.snap.json ({d} photos, {d} albums)\n", .{
+            self.username,
+            parsed.value.photos.len,
+            parsed.value.albums.len,
+        });
+        return true;
     }
 
     pub fn applyWalRecord(self: *UserStore, rec: zembed.WalRecord) !void {
@@ -544,6 +621,28 @@ pub fn flushAllUserStoresIfDirty() usize {
         }
     }
     return flushed;
+}
+
+pub fn reloadAllUserStoresIfChanged() usize {
+    const io = global_io orelse return 0;
+
+    var stores = std.ArrayList(*UserStore).empty;
+    defer stores.deinit(global_allocator);
+
+    registry_mutex.lockUncancelable(io);
+    var it = user_stores.valueIterator();
+    while (it.next()) |store_ptr| {
+        stores.append(global_allocator, store_ptr.*) catch break;
+    }
+    registry_mutex.unlock(io);
+
+    var reloaded: usize = 0;
+    for (stores.items) |store| {
+        if (store.reloadFromSnapshotIfChanged()) {
+            reloaded += 1;
+        }
+    }
+    return reloaded;
 }
 
 pub fn deinit() void {

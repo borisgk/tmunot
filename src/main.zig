@@ -39,6 +39,7 @@ pub fn main(init: std.process.Init) !void {
                 \\      --listen <host:port>    Listen address (default: 0.0.0.0:3001)
                 \\      --port <port>           Listen on 127.0.0.1:<port> (convenience for local testing)
                 \\      --insecure-cookies      Omit Secure flag on auth cookies (for plain HTTP localhost testing)
+                \\      --read-only             Run in read-only mirror mode (block mutations, auto-reload synced DB snapshots)
                 \\      --migrate-storage       Migrate legacy UUID originals & date-mirrored derivatives to new layout and exit
                 \\      --dry-run               Preview --migrate-storage changes without modifying files or DB
                 \\  -v, --version               Print version and exit
@@ -78,6 +79,8 @@ pub fn main(init: std.process.Init) !void {
             };
         } else if (std.mem.eql(u8, arg, "--insecure-cookies")) {
             overrides.insecure_cookies = true;
+        } else if (std.mem.eql(u8, arg, "--read-only")) {
+            overrides.read_only = true;
         } else if (std.mem.eql(u8, arg, "--migrate-storage")) {
             run_migrate_storage = true;
         } else if (std.mem.eql(u8, arg, "--dry-run")) {
@@ -152,7 +155,7 @@ pub fn main(init: std.process.Init) !void {
     }
     defer config.deinit(allocator);
 
-    // 2. Verify originals_dir exists and is writable (never silently create a missing mountpoint)
+    // 2. Verify originals_dir exists (and is writable when not running in read-only mirror mode)
     const cwd = std.Io.Dir.cwd();
     {
         var orig_dir = cwd.openDir(io, config.originals_dir, .{}) catch |err| {
@@ -161,10 +164,12 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         };
         orig_dir.close(io);
-        cwd.access(io, config.originals_dir, .{ .write = true }) catch |err| {
-            std.debug.print("Error: originals_dir '{s}' is not writable: {}\n", .{ config.originals_dir, err });
-            std.process.exit(1);
-        };
+        if (!config.read_only) {
+            cwd.access(io, config.originals_dir, .{ .write = true }) catch |err| {
+                std.debug.print("Error: originals_dir '{s}' is not writable: {}\n", .{ config.originals_dir, err });
+                std.process.exit(1);
+            };
+        }
     }
 
     // 3. Ensure app-managed state directories exist
@@ -207,15 +212,22 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    // Start the DB write queue drain fiber on the main async io context.
-    try db.write_queue.startDrainFiber(io);
+    if (config.read_only) {
+        @import("server/gallery/templates.zig").read_only_mode = true;
+        std.debug.print("Mode: READ-ONLY MIRROR (mutations disabled, auto-reloading synced DB snapshots)\n", .{});
+    }
 
-    // Install SIGINT/SIGTERM handlers and start periodic snapshot flush + shutdown watcher
+    // Install SIGINT/SIGTERM handlers and start periodic snapshot maintenance + shutdown watcher
     installSignalHandlers();
-    _ = io.async(maintenanceLoop, .{io});
+    _ = io.async(maintenanceLoop, .{ io, config.read_only });
 
-    // 6. Start background job processor
-    try processor.startQueueWorker(allocator, io, &config);
+    if (!config.read_only) {
+        // Start the DB write queue drain fiber on the main async io context.
+        try db.write_queue.startDrainFiber(io);
+
+        // 6. Start background job processor
+        try processor.startQueueWorker(allocator, io, &config);
+    }
 
     // 7. Start web server
     try server.startServer(io, auth_ctx, config);
@@ -237,25 +249,37 @@ fn installSignalHandlers() void {
     std.posix.sigaction(.TERM, &act, null);
 }
 
-fn maintenanceLoop(io: std.Io) void {
+fn maintenanceLoop(io: std.Io, read_only: bool) void {
     const tick_ms: i64 = 200;
     const flush_interval_ticks: usize = 60 * 1000 / @as(usize, @intCast(tick_ms)); // 60s
+    const reload_interval_ticks: usize = 15 * 1000 / @as(usize, @intCast(tick_ms)); // 15s
     var ticks: usize = 0;
 
     while (true) {
         io.sleep(std.Io.Duration.fromMilliseconds(tick_ms), .awake) catch {};
 
         if (shutdown_requested.load(.acquire)) {
-            std.debug.print("Shutdown signal received, flushing zembed snapshots...\n", .{});
-            const flushed = db.flushAllIfDirty();
-            std.debug.print("Flushed {d} snapshot(s). Exiting cleanly.\n", .{flushed});
+            if (read_only) {
+                std.debug.print("Shutdown signal received (read-only mode). Exiting cleanly.\n", .{});
+            } else {
+                std.debug.print("Shutdown signal received, flushing zembed snapshots...\n", .{});
+                const flushed = db.flushAllIfDirty();
+                std.debug.print("Flushed {d} snapshot(s). Exiting cleanly.\n", .{flushed});
+            }
             std.process.exit(0);
         }
 
         ticks += 1;
-        if (ticks >= flush_interval_ticks) {
-            ticks = 0;
-            _ = db.flushAllIfDirty();
+        if (read_only) {
+            if (ticks >= reload_interval_ticks) {
+                ticks = 0;
+                _ = db.reloadAllIfChanged();
+            }
+        } else {
+            if (ticks >= flush_interval_ticks) {
+                ticks = 0;
+                _ = db.flushAllIfDirty();
+            }
         }
     }
 }

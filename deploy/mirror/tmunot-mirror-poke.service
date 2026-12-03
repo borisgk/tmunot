@@ -1,0 +1,13 @@
+[Unit]
+Description=Notify secondary tmunot mirror to pull updated snapshots
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=tmunot
+Group=tmunot
+# Coalesce rapid snapshot flushes during batch uploads
+ExecStartPre=/bin/sleep 10
+ExecStart=/usr/bin/ssh -i /etc/tmunot/mirror_poke_id_ed25519 -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes tmunot-poke@jlm.rus9n.com
+# Never fail loudly if TSPU temporarily drops the poke; the 15m timer on jlm will catch up.
+SuccessExitStatus=0 255
