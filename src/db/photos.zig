@@ -747,6 +747,38 @@ pub fn bumpPhotoVersion(username: []const u8, uuid: []const u8, new_version: i64
     try store.commitWalAndApplyLocked(core.COL_PHOTOS, .update, aw.written());
 }
 
+/// Replaces a video's file metadata (extension, storage_path, dimensions, version)
+/// after transcoding while intentionally preserving the original upload's `sha256`
+/// so duplicate uploads of the raw camera file continue to be detected.
+pub fn updatePhotoVideoReplacement(
+    username: []const u8,
+    uuid: []const u8,
+    new_extension: []const u8,
+    new_storage_path: []const u8,
+    new_width: ?i32,
+    new_height: ?i32,
+    new_version: i64,
+) !void {
+    const store = try core.getStore(username);
+    store.engine.writeLock();
+    defer store.engine.writeUnlock();
+
+    const existing = store.photos.get(uuid) orelse return error.PhotoNotFound;
+    var updated = existing;
+    updated.extension = new_extension;
+    updated.storage_path = new_storage_path;
+    if (new_width) |w| updated.width = w;
+    if (new_height) |h| updated.height = h;
+    updated.version = new_version;
+
+    var arena = std.heap.ArenaAllocator.init(store.allocator);
+    defer arena.deinit();
+    var aw: std.Io.Writer.Allocating = .init(arena.allocator());
+    try std.json.Stringify.value(updated, .{ .emit_null_optional_fields = false }, &aw.writer);
+
+    try store.commitWalAndApplyLocked(core.COL_PHOTOS, .update, aw.written());
+}
+
 pub const YearCount = struct {
     photos: u64 = 0,
     videos: u64 = 0,

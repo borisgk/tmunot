@@ -411,6 +411,189 @@ pub fn handleRegeneratePhotos(req: *std.http.Server.Request, io: std.Io, req_all
     });
 }
 
+fn constantTimeEql(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    var diff: u8 = 0;
+    for (a, b) |x, y| {
+        diff |= x ^ y;
+    }
+    return diff == 0;
+}
+
+fn replacePathExtension(allocator: std.mem.Allocator, rel_path: []const u8, new_ext: []const u8) ![]u8 {
+    const existing_ext = std.fs.path.extension(rel_path);
+    const stem_path = rel_path[0 .. rel_path.len - existing_ext.len];
+    return std.fmt.allocPrint(allocator, "{s}.{s}", .{ stem_path, new_ext });
+}
+
+/// PUT /api/internal/videos/<uuid>/replace?user=<username>
+/// Authenticated via `Authorization: Bearer <config.transcode_token>`.
+/// Streams a transcoded .mp4 body to tmp, probes/validates it, atomically replaces the
+/// original on disk, updates extension/storage_path/version/VideoMetadataRecord, and
+/// preserves the original upload's `sha256` for duplicate detection.
+pub fn handleReplaceVideo(
+    req: *std.http.Server.Request,
+    io: std.Io,
+    req_alloc: std.mem.Allocator,
+    config: config_mod.Config,
+    target: []const u8,
+) !void {
+    const expected_token = config.transcode_token orelse {
+        try req.respond("Not Found", .{ .status = .not_found });
+        return;
+    };
+
+    var provided_token: []const u8 = "";
+    var hdr_it = req.iterateHeaders();
+    while (hdr_it.next()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+            if (std.mem.startsWith(u8, h.value, "Bearer ")) {
+                provided_token = std.mem.trim(u8, h.value[7..], " \t");
+            }
+        }
+    }
+    if (provided_token.len == 0 or !constantTimeEql(provided_token, expected_token)) {
+        std.debug.print("Rejected PUT {s}: 401 Invalid transcode bearer token\n", .{target});
+        try req.respond("Unauthorized", .{ .status = .unauthorized });
+        return;
+    }
+
+    const path_only = if (std.mem.indexOfScalar(u8, target, '?')) |q| target[0..q] else target;
+    const prefix = "/api/internal/videos/";
+    const suffix = "/replace";
+    if (path_only.len <= prefix.len + suffix.len) {
+        try req.respond("Bad Request", .{ .status = .bad_request });
+        return;
+    }
+    const uuid = path_only[prefix.len .. path_only.len - suffix.len];
+    if (uuid.len != 36) {
+        try req.respond("Invalid UUID", .{ .status = .bad_request });
+        return;
+    }
+
+    const user = (try server.getQueryParam(req_alloc, target, "user")) orelse {
+        try req.respond("Missing user query parameter", .{ .status = .bad_request });
+        return;
+    };
+    if (user.len == 0) {
+        try req.respond("Missing user query parameter", .{ .status = .bad_request });
+        return;
+    }
+
+    const loc = (try db.getPhotoLocationForUser(user, uuid, req_alloc)) orelse {
+        try req.respond("Not Found", .{ .status = .not_found });
+        return;
+    };
+    if (!storage.isVideoExtension(loc.extension)) {
+        try req.respond("Target item is not a video", .{ .status = .bad_request });
+        return;
+    }
+
+    // Stream incoming .mp4 directly to tmp_dir (up to 500 MiB) to keep RAM usage constant.
+    const tmp_path = try std.fmt.allocPrint(req_alloc, "{s}/{s}_replace.mp4", .{ config.tmp_dir, uuid });
+    try storage.ensureParentDir(io, tmp_path);
+    errdefer storage.unlinkQuiet(req_alloc, tmp_path);
+
+    const max_bytes: u64 = 500 * 1024 * 1024;
+    var total_written: u64 = 0;
+    {
+        var out_file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{});
+        defer out_file.close(io);
+
+        var file_buf: [65536]u8 = undefined;
+        var fw = out_file.writer(io, &file_buf);
+
+        var req_buf: [65536]u8 = undefined;
+        var rr = req.readerExpectNone(&req_buf);
+        var chunk: [65536]u8 = undefined;
+
+        while (true) {
+            const n = rr.readSliceShort(&chunk) catch |err| {
+                std.debug.print("Error reading replacement video body for {s}: {}\n", .{ uuid, err });
+                storage.unlinkQuiet(req_alloc, tmp_path);
+                try req.respond("Error reading request body", .{ .status = .bad_request });
+                return;
+            };
+            if (n == 0) break;
+            total_written += n;
+            if (total_written > max_bytes) {
+                storage.unlinkQuiet(req_alloc, tmp_path);
+                try req.respond("Payload Too Large", .{ .status = .payload_too_large });
+                return;
+            }
+            try fw.interface.writeAll(chunk[0..n]);
+        }
+        try fw.interface.flush();
+    }
+
+    if (total_written == 0) {
+        storage.unlinkQuiet(req_alloc, tmp_path);
+        try req.respond("Empty request body", .{ .status = .bad_request });
+        return;
+    }
+
+    // Validate replacement video with ffprobe / ISO BMFF header prober before touching original.
+    var probed = video_meta_mod.probeVideo(req_alloc, io, tmp_path, uuid) catch {
+        storage.unlinkQuiet(req_alloc, tmp_path);
+        try req.respond("Invalid video file", .{ .status = .bad_request });
+        return;
+    };
+    defer probed.deinit(req_alloc);
+
+    const codec_name = probed.record.codec_name orelse {
+        storage.unlinkQuiet(req_alloc, tmp_path);
+        try req.respond("Invalid video file: missing codec", .{ .status = .bad_request });
+        return;
+    };
+    if ((probed.width orelse 0) <= 0 or (probed.height orelse 0) <= 0) {
+        storage.unlinkQuiet(req_alloc, tmp_path);
+        try req.respond("Invalid video file: missing dimensions", .{ .status = .bad_request });
+        return;
+    }
+
+    // Compute canonical .mp4 target path and atomically swap into originals_dir.
+    const old_orig_path = try storage.resolveOriginalPath(req_alloc, config, loc.username, loc.year, loc.month, uuid, loc.extension, loc.storage_path);
+    const new_rel_path = if (loc.storage_path) |sp|
+        try replacePathExtension(req_alloc, sp, "mp4")
+    else
+        try std.fmt.allocPrint(req_alloc, "{s}/{s}/{s}/{s}.mp4", .{ loc.username, loc.year, loc.month, uuid });
+    const new_orig_path = try std.fmt.allocPrint(req_alloc, "{s}/{s}", .{ config.originals_dir, new_rel_path });
+
+    storage.moveFileSafe(req_alloc, io, tmp_path, new_orig_path) catch |err| {
+        storage.unlinkQuiet(req_alloc, tmp_path);
+        std.debug.print("Failed to install replacement video {s} -> {s}: {}\n", .{ tmp_path, new_orig_path, err });
+        try req.respond("Failed to save replacement video", .{ .status = .internal_server_error });
+        return;
+    };
+
+    if (!std.mem.eql(u8, old_orig_path, new_orig_path)) {
+        storage.unlinkQuiet(req_alloc, old_orig_path);
+    }
+
+    const new_version: i64 = @intFromFloat(util.getWallMillis());
+    try db.updatePhotoVideoReplacement(user, uuid, "mp4", new_rel_path, probed.width, probed.height, new_version);
+    try db.insertVideoMetadata(user, probed.record);
+
+    std.debug.print("[TRANSCODE] Replaced video {s} for user '{s}' -> {s} ({s}, {d} bytes)\n", .{
+        uuid,
+        user,
+        new_rel_path,
+        codec_name,
+        total_written,
+    });
+
+    const resp = try std.fmt.allocPrint(
+        req_alloc,
+        "{{\"status\":\"replaced\",\"uuid\":\"{s}\",\"codec\":\"{s}\",\"size\":{d}}}",
+        .{ uuid, codec_name, total_written },
+    );
+    try req.respond(resp, .{
+        .extra_headers = &.{
+            .{ .name = "content-type", .value = "application/json" },
+        },
+    });
+}
+
 test "parseChangeDate handles 16-char datetime-local and 19-char timestamps" {
     const testing = std.testing;
     const alloc = testing.allocator;

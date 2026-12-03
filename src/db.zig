@@ -59,6 +59,7 @@ pub const getVideoMetadata = photos.getVideoMetadata;
 pub const deletePhoto = photos.deletePhoto;
 pub const updatePhotoDate = photos.updatePhotoDate;
 pub const updatePhotoStorageMeta = photos.updatePhotoStorageMeta;
+pub const updatePhotoVideoReplacement = photos.updatePhotoVideoReplacement;
 pub const bumpPhotoVersion = photos.bumpPhotoVersion;
 pub const getPhotoDate = photos.getPhotoDate;
 pub const YearCount = photos.YearCount;

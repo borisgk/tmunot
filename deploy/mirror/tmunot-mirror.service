@@ -8,6 +8,7 @@ Type=oneshot
 User=tmunot
 Group=tmunot
 ExecStart=/usr/local/bin/tmunot-mirror-sync.sh
+ExecStartPost=+/usr/bin/systemctl start --no-block tmunot-video-transcoder.service
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=6

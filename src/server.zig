@@ -256,7 +256,7 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
             try req.respond("Read-only mirror instance", .{ .status = .forbidden });
             return;
         }
-        if (!std.mem.eql(u8, target, "/login")) {
+        if (!std.mem.eql(u8, target, "/login") and !std.mem.startsWith(u8, target, "/api/internal/")) {
             if (cookie_csrf.len == 0 or !std.mem.eql(u8, cookie_csrf, header_csrf)) {
                 std.debug.print("Rejected {s} {s}: 403 CSRF token mismatch (cookie_present={}, header_present={})\n", .{
                     @tagName(req.head.method),
@@ -718,6 +718,14 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
             },
         });
         return;
+    }
+
+    if (req.head.method == .PUT and std.mem.startsWith(u8, target, "/api/internal/videos/")) {
+        const path_only = if (std.mem.indexOfScalar(u8, target, '?')) |q| target[0..q] else target;
+        if (std.mem.endsWith(u8, path_only, "/replace")) {
+            try server_photos.handleReplaceVideo(req, io, req_alloc, config, target);
+            return;
+        }
     }
 
     if (req.head.method == .POST and std.mem.startsWith(u8, target, "/delete/")) {

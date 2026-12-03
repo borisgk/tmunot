@@ -1,0 +1,14 @@
+[Unit]
+Description=Transcode non-AV1 mirrored videos to 10-bit AV1 and replace on primary server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=tmunot
+Group=tmunot
+ExecStart=/usr/local/bin/tmunot-video-transcoder.py
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+CPUQuota=300%

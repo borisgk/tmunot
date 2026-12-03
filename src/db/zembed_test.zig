@@ -319,4 +319,40 @@ test "externalized photo_exif, camera_model backfill, compact snapshot, and dele
     try photos.deletePhoto("bob", "abcd1234-0000-7000-8000-000000000001");
     try testing.expect(!storage.fileExists(io, exif_path));
     try testing.expect((try photos.getPhotoExif("bob", "abcd1234-0000-7000-8000-000000000001", allocator)) == null);
+
+    // Video replacement updates extension, storage_path, and version while preserving original sha256
+    try photos.insertPhoto(.{
+        .uuid = "abcd1234-0000-7000-8000-000000000002",
+        .username = "bob",
+        .filename = "CLIP_001.mov",
+        .extension = "mov",
+        .year = "2026",
+        .month = "02",
+        .day = "21",
+        .shooting_date = "2026-02-21 11:00:00",
+        .upload_date = "2026-02-21 11:01:00",
+        .width = 1920,
+        .height = 1080,
+        .storage_path = "bob/2026/02/20260221_110000_CLIP_001_abcd1234.mov",
+        .sha256 = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567",
+    });
+    try photos.updatePhotoVideoReplacement(
+        "bob",
+        "abcd1234-0000-7000-8000-000000000002",
+        "mp4",
+        "bob/2026/02/20260221_110000_CLIP_001_abcd1234.mp4",
+        1920,
+        1080,
+        1700000001,
+    );
+    const v_list = try photos.getUserPhotos("bob", allocator);
+    defer {
+        for (v_list) |*p| @constCast(p).deinit(allocator);
+        allocator.free(v_list);
+    }
+    try testing.expectEqual(@as(usize, 1), v_list.len);
+    try testing.expectEqualStrings("mp4", v_list[0].extension);
+    try testing.expectEqualStrings("bob/2026/02/20260221_110000_CLIP_001_abcd1234.mp4", v_list[0].storage_path.?);
+    try testing.expectEqualStrings("deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567", v_list[0].sha256.?);
+    try testing.expectEqual(@as(i64, 1700000001), v_list[0].version);
 }

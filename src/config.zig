@@ -21,6 +21,7 @@ const RawConfig = struct {
     thumbnail_max_size: ?i32 = null,
     secure_cookies: ?bool = null,
     read_only: ?bool = null,
+    transcode_token: ?[]const u8 = null,
     db_dir: ?[]const u8 = null,
     avatars_dir: ?[]const u8 = null,
     previews_dir: ?[]const u8 = null,
@@ -41,6 +42,7 @@ pub const Config = struct {
     thumbnail_max_size: i32,
     secure_cookies: bool,
     read_only: bool = false,
+    transcode_token: ?[]const u8 = null,
     db_dir: []const u8,
     avatars_dir: []const u8,
     previews_dir: []const u8,
@@ -62,6 +64,7 @@ pub const Config = struct {
         allocator.free(self.cache_dir);
         allocator.free(self.tmp_dir);
         allocator.free(self.jwt_secret_path);
+        if (self.transcode_token) |t| allocator.free(t);
     }
 };
 
@@ -129,6 +132,12 @@ fn resolveConfig(allocator: std.mem.Allocator, raw: RawConfig, overrides: CliOve
     const jwt_secret_path = try resolveSubPath(allocator, raw.jwt_secret_path, data_dir, "jwt_secret.bin");
     errdefer allocator.free(jwt_secret_path);
 
+    const transcode_token: ?[]const u8 = if (raw.transcode_token) |t| blk: {
+        const trimmed = std.mem.trim(u8, t, " \t\r\n");
+        break :blk if (trimmed.len > 0) try allocator.dupe(u8, trimmed) else null;
+    } else null;
+    errdefer if (transcode_token) |t| allocator.free(t);
+
     const preview_max_size = raw.preview_max_size orelse 1200;
     const thumbnail_max_size = raw.thumbnail_max_size orelse 600;
 
@@ -142,6 +151,7 @@ fn resolveConfig(allocator: std.mem.Allocator, raw: RawConfig, overrides: CliOve
         .thumbnail_max_size = thumbnail_max_size,
         .secure_cookies = if (overrides.insecure_cookies) false else (raw.secure_cookies orelse true),
         .read_only = if (overrides.read_only) true else (raw.read_only orelse false),
+        .transcode_token = transcode_token,
         .db_dir = db_dir,
         .avatars_dir = avatars_dir,
         .previews_dir = previews_dir,
