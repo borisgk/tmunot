@@ -162,6 +162,11 @@ const UsersStore = struct {
         while (it.next()) |val_ptr| {
             try list.append(a, val_ptr.*);
         }
+        std.mem.sort(UserRecord, list.items, {}, struct {
+            fn lessThan(_: void, lhs: UserRecord, rhs: UserRecord) bool {
+                return std.mem.order(u8, lhs.username, rhs.username) == .lt;
+            }
+        }.lessThan);
 
         const snap = UsersSnapshot{
             .version = 1,

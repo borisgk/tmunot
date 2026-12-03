@@ -648,6 +648,35 @@ pub const UserStore = struct {
             });
         }
 
+        // Deterministic ordering makes rsync rolling-checksum deltas tiny (~1-2 KB per new photo).
+        std.mem.sort(CompactPhoto, photos_list.items, {}, struct {
+            fn lessThan(_: void, lhs: CompactPhoto, rhs: CompactPhoto) bool {
+                return std.mem.order(u8, lhs.uuid, rhs.uuid) == .lt;
+            }
+        }.lessThan);
+        std.mem.sort(photos_mod.PhotoExifRecord, exif_list.items, {}, struct {
+            fn lessThan(_: void, lhs: photos_mod.PhotoExifRecord, rhs: photos_mod.PhotoExifRecord) bool {
+                return std.mem.order(u8, lhs.uuid, rhs.uuid) == .lt;
+            }
+        }.lessThan);
+        std.mem.sort(photos_mod.VideoMetadataRecord, video_list.items, {}, struct {
+            fn lessThan(_: void, lhs: photos_mod.VideoMetadataRecord, rhs: photos_mod.VideoMetadataRecord) bool {
+                return std.mem.order(u8, lhs.uuid, rhs.uuid) == .lt;
+            }
+        }.lessThan);
+        std.mem.sort(CompactAlbum, albums_list.items, {}, struct {
+            fn lessThan(_: void, lhs: CompactAlbum, rhs: CompactAlbum) bool {
+                return std.mem.order(u8, lhs.uuid, rhs.uuid) == .lt;
+            }
+        }.lessThan);
+        std.mem.sort(albums_mod.AlbumPhotoRecord, ap_list.items, {}, struct {
+            fn lessThan(_: void, lhs: albums_mod.AlbumPhotoRecord, rhs: albums_mod.AlbumPhotoRecord) bool {
+                const a_ord = std.mem.order(u8, lhs.album_uuid, rhs.album_uuid);
+                if (a_ord != .eq) return a_ord == .lt;
+                return std.mem.order(u8, lhs.photo_uuid, rhs.photo_uuid) == .lt;
+            }
+        }.lessThan);
+
         const snap = CompactSnapshot{
             .version = 1,
             .photos = photos_list.items,
