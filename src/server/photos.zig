@@ -465,11 +465,12 @@ pub fn handleReplaceVideo(
         try req.respond("Bad Request", .{ .status = .bad_request });
         return;
     }
-    const uuid = path_only[prefix.len .. path_only.len - suffix.len];
-    if (uuid.len != 36) {
+    const raw_uuid = path_only[prefix.len .. path_only.len - suffix.len];
+    if (raw_uuid.len != 36) {
         try req.respond("Invalid UUID", .{ .status = .bad_request });
         return;
     }
+    const uuid = try req_alloc.dupe(u8, raw_uuid);
 
     const user = (try server.getQueryParam(req_alloc, target, "user")) orelse {
         try req.respond("Missing user query parameter", .{ .status = .bad_request });

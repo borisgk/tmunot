@@ -121,6 +121,7 @@ def upload_replacement(padre_url: str, token: str, username: str, uuid: str, mp4
             "-X", "PUT",
             "-H", f"Authorization: Bearer {token}",
             "-H", "Content-Type: video/mp4",
+            "-H", "Expect:",
             "--upload-file", mp4_path,
             "--connect-timeout", "20",
             "--max-time", "600",
@@ -208,6 +209,7 @@ def main() -> int:
 
     completed = 0
     failed = 0
+    consecutive_failures = 0
     for username, uuid, ext, codec, src_path in pending:
         if args.limit > 0 and completed >= args.limit:
             break
@@ -225,15 +227,20 @@ def main() -> int:
             out_size = os.path.getsize(tmp_out)
             pct = (1.0 - out_size / src_size) * 100.0 if src_size > 0 else 0.0
             print(
-                f"[transcoder] Encoded {uuid}: {src_size/1048576:.2f} -> {out_size/1048576:.2f} MiB ({pct:+.1f}% saved) in {dt:.1f}s; uploading to padre ...",
+                f"[transcoder] Encoded {uuid}: {src_size/1048576:.2f} -> {out_size/1048576:.2f} MiB ({pct:+.1f}% saved) in {dt:.1f}s; uploading to {padre_url} ...",
                 flush=True,
             )
             resp = upload_replacement(padre_url, token, username, uuid, tmp_out)
             print(f"[transcoder] Replaced on padre: {resp}", flush=True)
             completed += 1
+            consecutive_failures = 0
         except Exception as e:
             print(f"[transcoder] ERROR processing {uuid}: {e}", file=sys.stderr, flush=True)
             failed += 1
+            consecutive_failures += 1
+            if consecutive_failures >= 3:
+                print("[transcoder] Stopping after 3 consecutive failures.", file=sys.stderr, flush=True)
+                break
         finally:
             if os.path.exists(tmp_out):
                 try:
