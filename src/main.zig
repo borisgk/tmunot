@@ -201,6 +201,7 @@ pub fn main(init: std.process.Init) !void {
     // 4. Initialize DB
     try db.init(allocator, io, config.db_dir);
     defer db.deinit();
+    try db.setRuntimeOptions(config.cache_dir, config.read_only);
 
     // 5. Initialize AuthContext
     var auth_ctx = try auth.AuthContext.init(allocator, io, config.db_dir, config.jwt_secret_path);
@@ -251,7 +252,7 @@ fn installSignalHandlers() void {
 
 fn maintenanceLoop(io: std.Io, read_only: bool) void {
     const tick_ms: i64 = 200;
-    const flush_interval_ticks: usize = 60 * 1000 / @as(usize, @intCast(tick_ms)); // 60s
+    const flush_check_ticks: usize = 10 * 1000 / @as(usize, @intCast(tick_ms)); // check every 10s
     const reload_interval_ticks: usize = 15 * 1000 / @as(usize, @intCast(tick_ms)); // 15s
     var ticks: usize = 0;
 
@@ -276,9 +277,10 @@ fn maintenanceLoop(io: std.Io, read_only: bool) void {
                 _ = db.reloadAllIfChanged();
             }
         } else {
-            if (ticks >= flush_interval_ticks) {
+            if (ticks >= flush_check_ticks) {
                 ticks = 0;
-                _ = db.flushAllIfDirty();
+                // Flush dirty snapshots after 30s of write idle (or 5m max dirty age during continuous uploads)
+                _ = db.flushAllIfIdle(30, 300);
             }
         }
     }

@@ -16,7 +16,7 @@ pub const AlbumRecord = struct {
 
 pub const StoredAlbumRecord = struct {
     uuid: []const u8,
-    username: []const u8,
+    username: []const u8 = "",
     name: []const u8,
     description: ?[]const u8 = null,
     cover_photo_uuid: ?[]const u8 = null,

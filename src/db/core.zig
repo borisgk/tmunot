@@ -2,6 +2,9 @@ const std = @import("std");
 const zembed = @import("zembed");
 const photos_mod = @import("photos.zig");
 const albums_mod = @import("albums.zig");
+const storage = @import("../storage.zig");
+
+extern "c" fn time(t: ?*i64) i64;
 
 pub const COL_PHOTOS: u16 = 1;
 pub const COL_PHOTO_EXIF: u16 = 2;
@@ -44,6 +47,8 @@ pub const UserStore = struct {
     photo_to_albums: std.StringHashMap(std.StringHashMap(void)),
     last_snap_mtime_ns: i96 = 0,
     last_snap_size: u64 = 0,
+    last_write_time: i64 = 0,
+    first_dirty_time: i64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, db_dir: []const u8, username: []const u8) !*UserStore {
         const username_dup = try allocator.dupe(u8, username);
@@ -258,7 +263,9 @@ pub const UserStore = struct {
                 .ignore_unknown_fields = true,
             });
 
-            for (parsed.value.photos) |p| {
+            for (parsed.value.photos) |p_raw| {
+                var p = p_raw;
+                if (p.username.len == 0) p.username = self.username;
                 _ = try self.photos.insert(p);
             }
             for (parsed.value.photo_exif) |e| {
@@ -267,7 +274,9 @@ pub const UserStore = struct {
             for (parsed.value.video_metadata) |v| {
                 _ = try self.video_metadata.insert(v);
             }
-            for (parsed.value.albums) |alb| {
+            for (parsed.value.albums) |alb_raw| {
+                var alb = alb_raw;
+                if (alb.username.len == 0) alb.username = self.username;
                 _ = try self.albums.insert(alb);
             }
             for (parsed.value.album_photos) |ap| {
@@ -289,10 +298,61 @@ pub const UserStore = struct {
         const replayed = try zembed.WalReader.replay(self.allocator, self.io, self.wal_path, self, applyWalRecord);
         if (self.engine.wal) |*w| {
             w.uncompacted_records = replayed;
+            if (replayed > 0) {
+                const now = time(null);
+                self.first_dirty_time = now;
+                self.last_write_time = now;
+            }
         }
         if (self.engine.shouldCompact()) {
             try self.flushSnapshotLocked();
         }
+
+        // One-time automatic migration: externalize legacy in-snapshot photo_exif into sharded cache files
+        // and backfill PhotoRecord.camera_model so <user>.snap.json stays compact (~75% smaller).
+        if (global_cache_dir) |cache_dir| {
+            if (!global_read_only and self.photo_exif.count() > 0) {
+                self.externalizeLegacyExifLocked(cache_dir) catch |err| {
+                    std.debug.print("[zembed] warning: failed to externalize legacy EXIF for '{s}': {}\n", .{ self.username, err });
+                };
+            }
+        }
+    }
+
+    fn externalizeLegacyExifLocked(self: *UserStore, cache_dir: []const u8) !void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        var migrated: usize = 0;
+        var ex_it = self.photo_exif.valueIterator();
+        while (ex_it.next()) |ex_ptr| {
+            const ex = ex_ptr.*;
+            const exif_path = try storage.cacheExifPathFromDir(a, cache_dir, ex.uuid);
+            if (!storage.fileExists(self.io, exif_path)) {
+                var aw: std.Io.Writer.Allocating = .init(a);
+                try std.json.Stringify.value(ex, .{ .emit_null_optional_fields = false }, &aw.writer);
+                try storage.writeFileAtomic(a, self.io, exif_path, aw.written());
+            }
+
+            if (ex.Model) |raw_model| {
+                const trimmed = std.mem.trim(u8, raw_model, " \t\r\n\x00");
+                if (trimmed.len > 0) {
+                    if (self.photos.getPtr(ex.uuid)) |photo_ptr| {
+                        if (photo_ptr.camera_model == null) {
+                            photo_ptr.camera_model = try self.allocator.dupe(u8, trimmed);
+                        }
+                    }
+                }
+            }
+            migrated += 1;
+        }
+
+        self.photo_exif.deinit();
+        self.photo_exif = zembed.Table(photos_mod.PhotoExifRecord, .{ .primary_key = "uuid", .auto_increment = false }).init(self.allocator);
+
+        try self.flushSnapshotLocked();
+        std.debug.print("[zembed] externalized {d} legacy photo_exif record(s) for '{s}' into cache\n", .{ migrated, self.username });
     }
 
     /// Hot-reloads this user's in-memory tables from `<username>.snap.json` if the file
@@ -333,7 +393,9 @@ pub const UserStore = struct {
         self.album_to_photos = std.StringHashMap(std.StringHashMap(void)).init(self.allocator);
         self.photo_to_albums = std.StringHashMap(std.StringHashMap(void)).init(self.allocator);
 
-        for (parsed.value.photos) |p| {
+        for (parsed.value.photos) |p_raw| {
+            var p = p_raw;
+            if (p.username.len == 0) p.username = self.username;
             _ = self.photos.insert(p) catch continue;
         }
         for (parsed.value.photo_exif) |e| {
@@ -342,7 +404,9 @@ pub const UserStore = struct {
         for (parsed.value.video_metadata) |v| {
             _ = self.video_metadata.insert(v) catch continue;
         }
-        for (parsed.value.albums) |alb| {
+        for (parsed.value.albums) |alb_raw| {
+            var alb = alb_raw;
+            if (alb.username.len == 0) alb.username = self.username;
             _ = self.albums.insert(alb) catch continue;
         }
         for (parsed.value.album_photos) |ap| {
@@ -493,9 +557,64 @@ pub const UserStore = struct {
         defer arena.deinit();
         const a = arena.allocator();
 
-        var photos_list = std.ArrayList(photos_mod.PhotoRecord).empty;
+        const CompactPhoto = struct {
+            uuid: []const u8,
+            username: ?[]const u8 = null,
+            filename: []const u8,
+            extension: []const u8,
+            year: []const u8,
+            month: []const u8,
+            day: []const u8,
+            shooting_date: ?[]const u8 = null,
+            upload_date: []const u8,
+            width: ?i32 = null,
+            height: ?i32 = null,
+            version: ?i64 = null,
+            storage_path: ?[]const u8 = null,
+            sha256: ?[]const u8 = null,
+            camera_model: ?[]const u8 = null,
+        };
+
+        const CompactAlbum = struct {
+            uuid: []const u8,
+            username: ?[]const u8 = null,
+            name: []const u8,
+            description: ?[]const u8 = null,
+            cover_photo_uuid: ?[]const u8 = null,
+            created_at: []const u8,
+            updated_at: []const u8,
+        };
+
+        const CompactSnapshot = struct {
+            version: u32 = 1,
+            photos: []const CompactPhoto = &.{},
+            photo_exif: ?[]const photos_mod.PhotoExifRecord = null,
+            video_metadata: []const photos_mod.VideoMetadataRecord = &.{},
+            albums: []const CompactAlbum = &.{},
+            album_photos: []const albums_mod.AlbumPhotoRecord = &.{},
+        };
+
+        var photos_list = std.ArrayList(CompactPhoto).empty;
         var p_it = self.photos.valueIterator();
-        while (p_it.next()) |v| try photos_list.append(a, v.*);
+        while (p_it.next()) |v| {
+            try photos_list.append(a, .{
+                .uuid = v.uuid,
+                .username = if (std.mem.eql(u8, v.username, self.username)) null else v.username,
+                .filename = v.filename,
+                .extension = v.extension,
+                .year = v.year,
+                .month = v.month,
+                .day = v.day,
+                .shooting_date = v.shooting_date,
+                .upload_date = v.upload_date,
+                .width = v.width,
+                .height = v.height,
+                .version = if (v.version == 0) null else v.version,
+                .storage_path = v.storage_path,
+                .sha256 = v.sha256,
+                .camera_model = v.camera_model,
+            });
+        }
 
         var exif_list = std.ArrayList(photos_mod.PhotoExifRecord).empty;
         var e_it = self.photo_exif.valueIterator();
@@ -505,9 +624,19 @@ pub const UserStore = struct {
         var v_it = self.video_metadata.valueIterator();
         while (v_it.next()) |v| try video_list.append(a, v.*);
 
-        var albums_list = std.ArrayList(albums_mod.StoredAlbumRecord).empty;
+        var albums_list = std.ArrayList(CompactAlbum).empty;
         var a_it = self.albums.valueIterator();
-        while (a_it.next()) |v| try albums_list.append(a, v.*);
+        while (a_it.next()) |v| {
+            try albums_list.append(a, .{
+                .uuid = v.uuid,
+                .username = if (std.mem.eql(u8, v.username, self.username)) null else v.username,
+                .name = v.name,
+                .description = v.description,
+                .cover_photo_uuid = v.cover_photo_uuid,
+                .created_at = v.created_at,
+                .updated_at = v.updated_at,
+            });
+        }
 
         var ap_list = std.ArrayList(albums_mod.AlbumPhotoRecord).empty;
         var ap_it = self.album_photos.valueIterator();
@@ -519,10 +648,10 @@ pub const UserStore = struct {
             });
         }
 
-        const snap = UserSnapshot{
+        const snap = CompactSnapshot{
             .version = 1,
             .photos = photos_list.items,
-            .photo_exif = exif_list.items,
+            .photo_exif = if (exif_list.items.len > 0) exif_list.items else null,
             .video_metadata = video_list.items,
             .albums = albums_list.items,
             .album_photos = ap_list.items,
@@ -531,6 +660,8 @@ pub const UserStore = struct {
         var aw: std.Io.Writer.Allocating = .init(a);
         try std.json.Stringify.value(snap, .{ .emit_null_optional_fields = false }, &aw.writer);
         try self.engine.saveSnapshot(aw.written());
+        self.first_dirty_time = 0;
+        self.last_write_time = 0;
     }
 
     pub fn commitWalAndApplyLocked(self: *UserStore, collection_id: u16, opcode: zembed.Opcode, payload: []const u8) !void {
@@ -540,6 +671,9 @@ pub const UserStore = struct {
             .opcode = opcode,
             .payload = payload,
         });
+        const now = time(null);
+        if (self.first_dirty_time == 0) self.first_dirty_time = now;
+        self.last_write_time = now;
         if (self.engine.shouldCompact()) {
             try self.flushSnapshotLocked();
         }
@@ -558,6 +692,18 @@ pub var user_stores: std.StringHashMap(*UserStore) = undefined;
 pub var global_io: ?std.Io = null;
 pub var global_allocator: std.mem.Allocator = undefined;
 pub var global_db_dir: []const u8 = undefined;
+pub var global_cache_dir: ?[]u8 = null;
+pub var global_read_only: bool = false;
+
+pub fn setRuntimeOptions(cache_dir: []const u8, read_only: bool) !void {
+    const io = global_io orelse return error.DbNotInitialized;
+    registry_mutex.lockUncancelable(io);
+    defer registry_mutex.unlock(io);
+
+    if (global_cache_dir) |old| global_allocator.free(old);
+    global_cache_dir = try global_allocator.dupe(u8, cache_dir);
+    global_read_only = read_only;
+}
 
 pub fn init(allocator: std.mem.Allocator, io: std.Io, db_dir: []const u8) !void {
     registry_mutex.lockUncancelable(io);
@@ -623,6 +769,43 @@ pub fn flushAllUserStoresIfDirty() usize {
     return flushed;
 }
 
+pub fn flushAllUserStoresIfIdle(idle_secs: i64, max_dirty_age_secs: i64) usize {
+    const io = global_io orelse return 0;
+    const now = time(null);
+
+    var stores = std.ArrayList(*UserStore).empty;
+    defer stores.deinit(global_allocator);
+
+    registry_mutex.lockUncancelable(io);
+    var it = user_stores.valueIterator();
+    while (it.next()) |store_ptr| {
+        stores.append(global_allocator, store_ptr.*) catch break;
+    }
+    registry_mutex.unlock(io);
+
+    var flushed: usize = 0;
+    for (stores.items) |store| {
+        store.engine.writeLock();
+        defer store.engine.writeUnlock();
+
+        if (store.engine.wal) |*w| {
+            if (w.uncompacted_records > 0) {
+                const idle = (store.last_write_time == 0) or ((now - store.last_write_time) >= idle_secs);
+                const max_aged = (store.first_dirty_time > 0) and ((now - store.first_dirty_time) >= max_dirty_age_secs);
+                if (idle or max_aged) {
+                    store.flushSnapshotLocked() catch |err| {
+                        std.debug.print("[zembed] failed to flush snapshot for '{s}': {}\n", .{ store.username, err });
+                        continue;
+                    };
+                    std.debug.print("[zembed] flushed {s}.snap.json\n", .{store.username});
+                    flushed += 1;
+                }
+            }
+        }
+    }
+    return flushed;
+}
+
 pub fn reloadAllUserStoresIfChanged() usize {
     const io = global_io orelse return 0;
 
@@ -661,6 +844,11 @@ pub fn deinitWithFlush(flush_on_close: bool) void {
         }
         user_stores.deinit();
         global_allocator.free(global_db_dir);
+        if (global_cache_dir) |cd| {
+            global_allocator.free(cd);
+            global_cache_dir = null;
+        }
+        global_read_only = false;
         global_io = null;
     }
 }

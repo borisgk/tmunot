@@ -254,6 +254,21 @@ pub fn cacheHoverPath(allocator: std.mem.Allocator, config: config_mod.Config, u
     return std.fmt.allocPrint(allocator, "{s}/{s}/{s}/{s}_hover.mp4", .{ config.cache_dir, s.a, s.b, uuid });
 }
 
+pub fn cacheExifPathFromDir(allocator: std.mem.Allocator, cache_dir: []const u8, uuid: []const u8) ![]u8 {
+    const s = shardPrefix(uuid);
+    return std.fmt.allocPrint(allocator, "{s}/{s}/{s}/{s}_exif.json", .{ cache_dir, s.a, s.b, uuid });
+}
+
+pub fn cacheExifPath(allocator: std.mem.Allocator, config: config_mod.Config, uuid: []const u8) ![]u8 {
+    return cacheExifPathFromDir(allocator, config.cache_dir, uuid);
+}
+
+pub fn unlinkQuiet(allocator: std.mem.Allocator, path: []const u8) void {
+    const path_c = std.fmt.allocPrintSentinel(allocator, "{s}", .{path}, 0) catch return;
+    defer allocator.free(path_c);
+    _ = unlink(path_c.ptr);
+}
+
 pub fn legacyPreviewPath(allocator: std.mem.Allocator, config: config_mod.Config, username: []const u8, year: []const u8, month: []const u8, uuid: []const u8, ext: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator, "{s}/{s}/{s}/{s}/{s}.{s}", .{ config.previews_dir, username, year, month, uuid, ext });
 }

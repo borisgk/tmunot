@@ -7,6 +7,7 @@ pub const write_queue = @import("db/write_queue.zig");
 
 // From core
 pub const init = core.init;
+pub const setRuntimeOptions = core.setRuntimeOptions;
 pub const deinit = core.deinit;
 
 pub fn flushAllIfDirty() usize {
@@ -17,6 +18,17 @@ pub fn flushAllIfDirty() usize {
     };
     if (users_flushed) count += 1;
     count += core.flushAllUserStoresIfDirty();
+    return count;
+}
+
+pub fn flushAllIfIdle(idle_secs: i64, max_dirty_age_secs: i64) usize {
+    var count: usize = 0;
+    const users_flushed = users.flushUsersIfDirty() catch |err| blk: {
+        std.debug.print("[zembed] failed to flush users snapshot: {}\n", .{err});
+        break :blk false;
+    };
+    if (users_flushed) count += 1;
+    count += core.flushAllUserStoresIfIdle(idle_secs, max_dirty_age_secs);
     return count;
 }
 

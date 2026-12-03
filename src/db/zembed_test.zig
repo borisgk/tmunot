@@ -238,3 +238,85 @@ test "zembed photos, EXIF, video metadata, albums, cascades, and WAL crash repla
     }
     try testing.expectEqual(@as(usize, 0), remaining_albums.len);
 }
+
+test "externalized photo_exif, camera_model backfill, compact snapshot, and delete cleanup" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const storage = @import("../storage.zig");
+
+    const root_dir = "/tmp/tmunot_exif_ext_test";
+    const db_dir = root_dir ++ "/db";
+    const cache_dir = root_dir ++ "/cache";
+    std.Io.Dir.cwd().deleteTree(io, root_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, root_dir) catch {};
+
+    try std.Io.Dir.cwd().createDirPath(io, db_dir);
+    try std.Io.Dir.cwd().createDirPath(io, cache_dir);
+
+    // 1. Seed a legacy DB (without cache_dir) so photo_exif lands in bob.snap.json
+    try core.init(allocator, io, db_dir);
+    try photos.insertPhoto(.{
+        .uuid = "abcd1234-0000-7000-8000-000000000001",
+        .username = "bob",
+        .filename = "IMG_001.jpg",
+        .extension = "jpg",
+        .year = "2026",
+        .month = "02",
+        .day = "21",
+        .shooting_date = "2026-02-21 10:00:00",
+        .upload_date = "2026-02-21 10:01:00",
+        .width = 1920,
+        .height = 1080,
+    });
+    try photos.insertPhotoExif("bob", .{
+        .uuid = "abcd1234-0000-7000-8000-000000000001",
+        .Make = "Google",
+        .Model = "Pixel 9a",
+        .ISOSpeedRatings = "100",
+    });
+    core.deinit();
+
+    // 2. Reopen WITH cache_dir enabled -> legacy photo_exif auto-externalizes & backfills camera_model
+    try core.init(allocator, io, db_dir);
+    defer core.deinit();
+    try core.setRuntimeOptions(cache_dir, false);
+
+    // Trigger load + migration
+    const list = try photos.getUserPhotos("bob", allocator);
+    defer {
+        for (list) |*p| @constCast(p).deinit(allocator);
+        allocator.free(list);
+    }
+    try testing.expectEqual(@as(usize, 1), list.len);
+    try testing.expectEqualStrings("bob", list[0].username);
+    try testing.expectEqualStrings("Pixel 9a", list[0].camera_model.?);
+
+    // Sharded EXIF file exists and is readable via getPhotoExif
+    const exif_path = try storage.cacheExifPathFromDir(allocator, cache_dir, "abcd1234-0000-7000-8000-000000000001");
+    defer allocator.free(exif_path);
+    try testing.expect(storage.fileExists(io, exif_path));
+
+    var ex = (try photos.getPhotoExif("bob", "abcd1234-0000-7000-8000-000000000001", allocator)).?;
+    defer ex.deinit(allocator);
+    try testing.expectEqualStrings("Google", ex.Make.?);
+    try testing.expectEqualStrings("100", ex.ISOSpeedRatings.?);
+
+    // Compact snapshot on disk omits photo_exif, redundant username, and version=0
+    {
+        var f = try std.Io.Dir.cwd().openFile(io, db_dir ++ "/bob.snap.json", .{});
+        defer f.close(io);
+        var buf: [1024]u8 = undefined;
+        var r = f.reader(io, &buf);
+        const snap_bytes = try r.interface.allocRemaining(allocator, .limited(64 * 1024));
+        defer allocator.free(snap_bytes);
+        try testing.expect(std.mem.indexOf(u8, snap_bytes, "\"photo_exif\"") == null);
+        try testing.expect(std.mem.indexOf(u8, snap_bytes, "\"username\":\"bob\"") == null);
+        try testing.expect(std.mem.indexOf(u8, snap_bytes, "\"version\":0") == null);
+        try testing.expect(std.mem.indexOf(u8, snap_bytes, "\"camera_model\":\"Pixel 9a\"") != null);
+    }
+
+    // Deleting photo unlinks externalized EXIF file
+    try photos.deletePhoto("bob", "abcd1234-0000-7000-8000-000000000001");
+    try testing.expect(!storage.fileExists(io, exif_path));
+    try testing.expect((try photos.getPhotoExif("bob", "abcd1234-0000-7000-8000-000000000001", allocator)) == null);
+}

@@ -4,7 +4,7 @@ const storage = @import("../storage.zig");
 
 pub const PhotoRecord = struct {
     uuid: []const u8,
-    username: []const u8,
+    username: []const u8 = "",
     filename: []const u8,
     extension: []const u8,
     year: []const u8,
@@ -17,6 +17,7 @@ pub const PhotoRecord = struct {
     version: i64 = 0,
     storage_path: ?[]const u8 = null,
     sha256: ?[]const u8 = null,
+    camera_model: ?[]const u8 = null,
 
     pub fn clone(self: PhotoRecord, allocator: std.mem.Allocator) !PhotoRecord {
         const uuid = try allocator.dupe(u8, self.uuid);
@@ -50,6 +51,9 @@ pub const PhotoRecord = struct {
         errdefer if (storage_path) |sp| allocator.free(sp);
 
         const sha256 = if (self.sha256) |h| try allocator.dupe(u8, h) else null;
+        errdefer if (sha256) |h| allocator.free(h);
+
+        const camera_model = if (self.camera_model) |cm| try allocator.dupe(u8, cm) else null;
 
         return .{
             .uuid = uuid,
@@ -66,6 +70,7 @@ pub const PhotoRecord = struct {
             .version = self.version,
             .storage_path = storage_path,
             .sha256 = sha256,
+            .camera_model = camera_model,
         };
     }
 
@@ -81,6 +86,7 @@ pub const PhotoRecord = struct {
         allocator.free(self.upload_date);
         if (self.storage_path) |sp| allocator.free(sp);
         if (self.sha256) |h| allocator.free(h);
+        if (self.camera_model) |cm| allocator.free(cm);
     }
 };
 
@@ -557,19 +563,67 @@ pub fn getUserPhotosFiltered(username: []const u8, year_filter: ?[]const u8, all
 
 pub fn insertPhotoExif(username: []const u8, record: PhotoExifRecord) !void {
     const store = try core.getStore(username);
-    store.engine.writeLock();
-    defer store.engine.writeUnlock();
 
     var arena = std.heap.ArenaAllocator.init(store.allocator);
     defer arena.deinit();
-    var aw: std.Io.Writer.Allocating = .init(arena.allocator());
+    const a = arena.allocator();
+
+    var aw: std.Io.Writer.Allocating = .init(a);
     try std.json.Stringify.value(record, .{ .emit_null_optional_fields = false }, &aw.writer);
 
+    if (core.global_cache_dir) |cache_dir| {
+        const exif_path = try storage.cacheExifPathFromDir(a, cache_dir, record.uuid);
+        try storage.writeFileAtomic(a, store.io, exif_path, aw.written());
+
+        // Keep trimmed camera_model on the hot PhotoRecord for O(1) admin stats.
+        const trimmed_model: ?[]const u8 = if (record.Model) |m| blk: {
+            const t = std.mem.trim(u8, m, " \t\r\n\x00");
+            break :blk if (t.len > 0) t else null;
+        } else null;
+
+        if (trimmed_model) |model| {
+            store.engine.writeLock();
+            defer store.engine.writeUnlock();
+            if (store.photos.get(record.uuid)) |existing| {
+                const same = if (existing.camera_model) |cm| std.mem.eql(u8, cm, model) else false;
+                if (!same) {
+                    var updated = existing;
+                    updated.camera_model = model;
+                    var paw: std.Io.Writer.Allocating = .init(a);
+                    try std.json.Stringify.value(updated, .{ .emit_null_optional_fields = false }, &paw.writer);
+                    try store.commitWalAndApplyLocked(core.COL_PHOTOS, .update, paw.written());
+                }
+            }
+        }
+        return;
+    }
+
+    store.engine.writeLock();
+    defer store.engine.writeUnlock();
     try store.commitWalAndApplyLocked(core.COL_PHOTO_EXIF, .insert, aw.written());
 }
 
 pub fn getPhotoExif(username: []const u8, uuid: []const u8, allocator: std.mem.Allocator) !?PhotoExifRecord {
     const store = try core.getStore(username);
+
+    if (core.global_cache_dir) |cache_dir| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const exif_path = try storage.cacheExifPathFromDir(a, cache_dir, uuid);
+        if (std.Io.Dir.cwd().openFile(store.io, exif_path, .{})) |file| {
+            defer file.close(store.io);
+            var read_buf: [4096]u8 = undefined;
+            var reader = file.reader(store.io, &read_buf);
+            if (reader.interface.allocRemaining(a, .limited(256 * 1024))) |bytes| {
+                if (std.json.parseFromSlice(PhotoExifRecord, a, bytes, .{ .ignore_unknown_fields = true })) |parsed| {
+                    return try parsed.value.clone(allocator);
+                } else |_| {}
+            } else |_| {}
+        } else |_| {}
+    }
+
     store.engine.readLock();
     defer store.engine.readUnlock();
 
@@ -599,10 +653,17 @@ pub fn getVideoMetadata(username: []const u8, uuid: []const u8, allocator: std.m
 
 pub fn deletePhoto(username: []const u8, uuid: []const u8) !void {
     const store = try core.getStore(username);
-    store.engine.writeLock();
-    defer store.engine.writeUnlock();
+    {
+        store.engine.writeLock();
+        defer store.engine.writeUnlock();
+        try store.commitWalAndApplyLocked(core.COL_PHOTOS, .delete, uuid);
+    }
 
-    try store.commitWalAndApplyLocked(core.COL_PHOTOS, .delete, uuid);
+    if (core.global_cache_dir) |cache_dir| {
+        const exif_path = storage.cacheExifPathFromDir(store.allocator, cache_dir, uuid) catch return;
+        defer store.allocator.free(exif_path);
+        storage.unlinkQuiet(store.allocator, exif_path);
+    }
 }
 
 pub fn updatePhotoDate(
@@ -746,19 +807,22 @@ pub fn collectUserStats(
             e_gop.value_ptr.* = 0;
         }
         e_gop.value_ptr.* += 1;
-    }
 
-    var exif_it = store.photo_exif.valueIterator();
-    while (exif_it.next()) |e| {
-        if (e.Model) |raw_model| {
-            const trimmed = std.mem.trim(u8, raw_model, " \t\r\n\x00");
-            if (trimmed.len == 0) continue;
-            const c_gop = try camera_map.getOrPut(trimmed);
-            if (!c_gop.found_existing) {
-                c_gop.key_ptr.* = try allocator.dupe(u8, trimmed);
-                c_gop.value_ptr.* = 0;
+        // Camera model from hot PhotoRecord (or legacy in-memory photo_exif fallback)
+        const raw_model: ?[]const u8 = p.camera_model orelse blk: {
+            if (store.photo_exif.get(p.uuid)) |ex| break :blk ex.Model;
+            break :blk null;
+        };
+        if (raw_model) |m| {
+            const trimmed = std.mem.trim(u8, m, " \t\r\n\x00");
+            if (trimmed.len > 0) {
+                const c_gop = try camera_map.getOrPut(trimmed);
+                if (!c_gop.found_existing) {
+                    c_gop.key_ptr.* = try allocator.dupe(u8, trimmed);
+                    c_gop.value_ptr.* = 0;
+                }
+                c_gop.value_ptr.* += 1;
             }
-            c_gop.value_ptr.* += 1;
         }
     }
 
