@@ -627,7 +627,39 @@ fn handleRequest(req: *std.http.Server.Request, io: std.Io, stream: std.Io.net.S
         }
 
         const html = try server_gallery.generateUsersHtml(req_alloc);
-        defer req_alloc.free(html);
+        defer std.heap.page_allocator.free(html);
+        try respondWithCookies(
+            req,
+            req_alloc,
+            html,
+            &.{
+                .{ .name = "content-type", .value = "text/html" },
+                .{ .name = "cache-control", .value = "no-cache, no-store, must-revalidate" },
+            },
+            refreshed_auth_cookie,
+            null,
+        );
+        return;
+    }
+
+    if (req.head.method == .GET and std.mem.eql(u8, target, "/admin/stats")) {
+        if (!is_authenticated or username == null) {
+            try req.respond("", .{
+                .status = .see_other,
+                .extra_headers = &.{
+                    .{ .name = "location", .value = "/" },
+                },
+            });
+            return;
+        }
+
+        if (!auth_ctx.isAdmin(username.?)) {
+            try req.respond("Forbidden", .{ .status = .forbidden });
+            return;
+        }
+
+        const html = try server_gallery.generateAdminStatsHtml(req_alloc);
+        defer std.heap.page_allocator.free(html);
         try respondWithCookies(
             req,
             req_alloc,

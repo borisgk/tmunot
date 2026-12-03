@@ -656,6 +656,30 @@ pub fn renderUsersHtml(writer: anytype) !void {
         \\        .btn-outline:hover {
         \\            background: var(--md-sys-color-surface-container-high);
         \\        }
+        \\        .admin-tabs {
+        \\            display: flex;
+        \\            gap: 8px;
+        \\            margin-bottom: 28px;
+        \\            border-bottom: 1px solid var(--md-sys-color-outline-variant, #cac4d0);
+        \\            padding-bottom: 12px;
+        \\        }
+        \\        .admin-tab {
+        \\            text-decoration: none;
+        \\            padding: 8px 18px;
+        \\            border-radius: 20px;
+        \\            font-weight: 500;
+        \\            font-size: 0.95rem;
+        \\            color: var(--md-sys-color-on-surface-variant);
+        \\            transition: background-color 0.2s, color 0.2s;
+        \\        }
+        \\        .admin-tab:hover {
+        \\            background: var(--md-sys-color-surface-container-high);
+        \\            color: var(--md-sys-color-on-surface);
+        \\        }
+        \\        .admin-tab.active {
+        \\            background: var(--md-sys-color-primary-container);
+        \\            color: var(--md-sys-color-on-primary-container);
+        \\        }
         \\    </style>
         \\</head>
         \\<body class="gallery-body">
@@ -676,6 +700,10 @@ pub fn renderUsersHtml(writer: anytype) !void {
         \\    </header>
         \\
         \\    <main class="admin-container">
+        \\        <nav class="admin-tabs" aria-label="Admin sections">
+        \\            <a href="/users" class="admin-tab active" aria-current="page">Users &amp; Maintenance</a>
+        \\            <a href="/admin/stats" class="admin-tab">Statistics</a>
+        \\        </nav>
         \\        <section class="admin-section">
         \\            <h2>User Management</h2>
         \\            <div id="users-grid" class="users-grid"></div>
@@ -771,6 +799,394 @@ pub fn renderUsersHtml(writer: anytype) !void {
         \\
         \\    <script src="/js/core.js" defer></script>
         \\    <script src="/js/users.js" defer></script>
+        \\</body>
+        \\</html>
+        \\
+    );
+}
+
+pub fn renderAdminStatsHtml(writer: anytype) !void {
+    try writer.writeAll(
+        \\<!DOCTYPE html>
+        \\<html lang="en">
+        \\<head>
+        \\    <meta charset="UTF-8">
+        \\    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        \\    <title>Statistics - Admin</title>
+        \\    <link rel="stylesheet" href="/css/styles.css">
+        \\    <style>
+        \\        .admin-container {
+        \\            max-width: 1200px;
+        \\            margin: 40px auto;
+        \\            padding: 32px;
+        \\        }
+        \\        .admin-tabs {
+        \\            display: flex;
+        \\            align-items: center;
+        \\            justify-content: space-between;
+        \\            gap: 12px;
+        \\            flex-wrap: wrap;
+        \\            margin-bottom: 28px;
+        \\            border-bottom: 1px solid var(--md-sys-color-outline-variant, #cac4d0);
+        \\            padding-bottom: 12px;
+        \\        }
+        \\        .admin-tabs__links {
+        \\            display: flex;
+        \\            gap: 8px;
+        \\        }
+        \\        .admin-tab {
+        \\            text-decoration: none;
+        \\            padding: 8px 18px;
+        \\            border-radius: 20px;
+        \\            font-weight: 500;
+        \\            font-size: 0.95rem;
+        \\            color: var(--md-sys-color-on-surface-variant);
+        \\            transition: background-color 0.2s, color 0.2s;
+        \\        }
+        \\        .admin-tab:hover {
+        \\            background: var(--md-sys-color-surface-container-high);
+        \\            color: var(--md-sys-color-on-surface);
+        \\        }
+        \\        .admin-tab.active {
+        \\            background: var(--md-sys-color-primary-container);
+        \\            color: var(--md-sys-color-on-primary-container);
+        \\        }
+        \\        .stats-refresh-bar {
+        \\            display: flex;
+        \\            align-items: center;
+        \\            gap: 12px;
+        \\            font-size: 0.85rem;
+        \\            color: var(--md-sys-color-on-surface-variant);
+        \\        }
+        \\        .btn-outline {
+        \\            background: transparent;
+        \\            color: var(--md-sys-color-primary);
+        \\            border: 1px solid var(--md-sys-color-outline);
+        \\            padding: 8px 16px;
+        \\            border-radius: 20px;
+        \\            font-weight: 500;
+        \\            cursor: pointer;
+        \\            font-family: inherit;
+        \\        }
+        \\        .btn-outline:hover { background: var(--md-sys-color-surface-container-high); }
+        \\        .btn-outline:disabled { opacity: 0.5; cursor: not-allowed; }
+        \\        .kpi-grid {
+        \\            display: grid;
+        \\            grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+        \\            gap: 16px;
+        \\            margin-bottom: 24px;
+        \\        }
+        \\        .stat-card {
+        \\            background: var(--md-sys-color-surface-container);
+        \\            border-radius: var(--md-sys-shape-corner-large);
+        \\            padding: 22px 24px;
+        \\            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.08);
+        \\        }
+        \\        .kpi-label {
+        \\            font-size: 0.85rem;
+        \\            color: var(--md-sys-color-on-surface-variant);
+        \\            margin-bottom: 6px;
+        \\        }
+        \\        .kpi-value {
+        \\            font-size: 1.85rem;
+        \\            font-weight: 600;
+        \\            color: var(--md-sys-color-on-surface);
+        \\            line-height: 1.2;
+        \\        }
+        \\        .kpi-sub {
+        \\            margin-top: 6px;
+        \\            font-size: 0.85rem;
+        \\            color: var(--md-sys-color-on-surface-variant);
+        \\        }
+        \\        .stats-section {
+        \\            margin-bottom: 24px;
+        \\        }
+        \\        .stats-section h2 {
+        \\            margin: 0 0 16px 0;
+        \\            font-size: 1.15rem;
+        \\            font-weight: 600;
+        \\            color: var(--md-sys-color-on-surface);
+        \\        }
+        \\        .stats-two-col {
+        \\            display: grid;
+        \\            grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+        \\            gap: 24px;
+        \\            margin-bottom: 24px;
+        \\        }
+        \\        .stacked-bar {
+        \\            display: flex;
+        \\            height: 14px;
+        \\            border-radius: 7px;
+        \\            overflow: hidden;
+        \\            background: var(--md-sys-color-surface-container-highest, rgba(128,128,128,0.18));
+        \\            margin-bottom: 16px;
+        \\        }
+        \\        .seg-originals { background: var(--md-sys-color-primary, #3858e9); }
+        \\        .seg-cache { background: #14b8a6; }
+        \\        .seg-db { background: #f59e0b; }
+        \\        .seg-other { background: #94a3b8; }
+        \\        .seg-disk-used { background: var(--md-sys-color-primary, #3858e9); }
+        \\        .legend-grid {
+        \\            display: grid;
+        \\            grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+        \\            gap: 12px;
+        \\        }
+        \\        .legend-item {
+        \\            display: flex;
+        \\            align-items: center;
+        \\            gap: 10px;
+        \\        }
+        \\        .legend-dot {
+        \\            width: 12px;
+        \\            height: 12px;
+        \\            border-radius: 3px;
+        \\            flex-shrink: 0;
+        \\        }
+        \\        .legend-name {
+        \\            font-size: 0.85rem;
+        \\            color: var(--md-sys-color-on-surface-variant);
+        \\        }
+        \\        .legend-val {
+        \\            font-size: 0.95rem;
+        \\            font-weight: 600;
+        \\            color: var(--md-sys-color-on-surface);
+        \\        }
+        \\        .disk-divider {
+        \\            border-top: 1px solid var(--md-sys-color-outline-variant, #cac4d0);
+        \\            margin-top: 18px;
+        \\            padding-top: 16px;
+        \\        }
+        \\        .year-chart {
+        \\            display: flex;
+        \\            flex-direction: column;
+        \\            gap: 10px;
+        \\        }
+        \\        .year-row {
+        \\            display: grid;
+        \\            grid-template-columns: 64px 1fr 110px;
+        \\            align-items: center;
+        \\            gap: 12px;
+        \\            text-decoration: none;
+        \\            color: inherit;
+        \\            padding: 4px 6px;
+        \\            border-radius: 8px;
+        \\            transition: background-color 0.15s;
+        \\        }
+        \\        .year-row:hover {
+        \\            background: var(--md-sys-color-surface-container-high);
+        \\        }
+        \\        .year-label {
+        \\            font-weight: 600;
+        \\            font-size: 0.95rem;
+        \\            color: var(--md-sys-color-on-surface);
+        \\        }
+        \\        .year-track {
+        \\            height: 18px;
+        \\            border-radius: 6px;
+        \\            background: var(--md-sys-color-surface-container-highest, rgba(128,128,128,0.16));
+        \\            overflow: hidden;
+        \\            display: flex;
+        \\        }
+        \\        .year-bar-photo { background: var(--md-sys-color-primary, #3858e9); height: 100%; }
+        \\        .year-bar-video { background: #14b8a6; height: 100%; }
+        \\        .year-count {
+        \\            text-align: right;
+        \\            font-size: 0.85rem;
+        \\            color: var(--md-sys-color-on-surface-variant);
+        \\            font-variant-numeric: tabular-nums;
+        \\        }
+        \\        .chart-legend {
+        \\            display: flex;
+        \\            gap: 16px;
+        \\            margin-bottom: 12px;
+        \\            font-size: 0.82rem;
+        \\            color: var(--md-sys-color-on-surface-variant);
+        \\        }
+        \\        .chart-legend span {
+        \\            display: inline-flex;
+        \\            align-items: center;
+        \\            gap: 6px;
+        \\        }
+        \\        .stats-table-wrap {
+        \\            overflow-x: auto;
+        \\        }
+        \\        .stats-table {
+        \\            width: 100%;
+        \\            border-collapse: collapse;
+        \\            font-size: 0.92rem;
+        \\        }
+        \\        .stats-table th, .stats-table td {
+        \\            padding: 10px 12px;
+        \\            text-align: left;
+        \\            border-bottom: 1px solid var(--md-sys-color-outline-variant, rgba(128,128,128,0.2));
+        \\        }
+        \\        .stats-table th {
+        \\            color: var(--md-sys-color-on-surface-variant);
+        \\            font-weight: 500;
+        \\            font-size: 0.82rem;
+        \\            text-transform: uppercase;
+        \\            letter-spacing: 0.04em;
+        \\        }
+        \\        .stats-table td.num, .stats-table th.num {
+        \\            text-align: right;
+        \\            font-variant-numeric: tabular-nums;
+        \\        }
+        \\        .mini-list {
+        \\            display: flex;
+        \\            flex-direction: column;
+        \\            gap: 10px;
+        \\        }
+        \\        .mini-row {
+        \\            display: grid;
+        \\            grid-template-columns: minmax(90px, 1fr) 1fr 72px;
+        \\            align-items: center;
+        \\            gap: 10px;
+        \\            font-size: 0.9rem;
+        \\        }
+        \\        .mini-label {
+        \\            overflow: hidden;
+        \\            text-overflow: ellipsis;
+        \\            white-space: nowrap;
+        \\            color: var(--md-sys-color-on-surface);
+        \\        }
+        \\        .mini-track {
+        \\            height: 10px;
+        \\            border-radius: 5px;
+        \\            background: var(--md-sys-color-surface-container-highest, rgba(128,128,128,0.16));
+        \\            overflow: hidden;
+        \\        }
+        \\        .mini-fill {
+        \\            height: 100%;
+        \\            border-radius: 5px;
+        \\            background: var(--md-sys-color-primary, #3858e9);
+        \\        }
+        \\        .mini-fill.video { background: #14b8a6; }
+        \\        .mini-val {
+        \\            text-align: right;
+        \\            color: var(--md-sys-color-on-surface-variant);
+        \\            font-variant-numeric: tabular-nums;
+        \\        }
+        \\        .stats-loading, .stats-empty {
+        \\            text-align: center;
+        \\            padding: 36px 16px;
+        \\            color: var(--md-sys-color-on-surface-variant);
+        \\        }
+        \\        @media (max-width: 640px) {
+        \\            .admin-container { margin: 16px auto; padding: 16px; }
+        \\            .year-row { grid-template-columns: 52px 1fr 86px; }
+        \\        }
+        \\    </style>
+        \\</head>
+        \\<body class="gallery-body">
+        \\    <header class="md-top-app-bar">
+        \\        <div class="md-top-app-bar__left">
+        \\            <a href="/" class="md-header-logout-icon-btn" style="text-decoration: none;" title="Back to Gallery" aria-label="Back to Gallery">
+        \\                <svg viewBox="0 0 24 24" fill="currentColor"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg>
+        \\            </a>
+        \\        </div>
+        \\        <span class="md-top-app-bar__title">Admin</span>
+        \\        <div class="md-top-app-bar__actions">
+        \\            <button type="button" class="md-header-logout-icon-btn" data-action="logout" title="Logout" aria-label="Logout">
+        \\                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+        \\                    <path d="M17 7l-1.41 1.41L18.17 11H8v2h10.17l-2.58 2.58L17 17l5-5zM4 5h8V3H4c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h8v-2H4V5z"/>
+        \\                </svg>
+        \\            </button>
+        \\        </div>
+        \\    </header>
+        \\
+        \\    <main class="admin-container">
+        \\        <nav class="admin-tabs" aria-label="Admin sections">
+        \\            <div class="admin-tabs__links">
+        \\                <a href="/users" class="admin-tab">Users &amp; Maintenance</a>
+        \\                <a href="/admin/stats" class="admin-tab active" aria-current="page">Statistics</a>
+        \\            </div>
+        \\            <div class="stats-refresh-bar">
+        \\                <span id="stats-updated">Loading...</span>
+        \\                <button type="button" id="btn-refresh-stats" class="btn-outline">Refresh</button>
+        \\            </div>
+        \\        </nav>
+        \\
+        \\        <div id="stats-loading" class="stats-loading">Computing library and storage statistics...</div>
+        \\
+        \\        <div id="stats-content" hidden>
+        \\            <section class="kpi-grid" aria-label="Library overview">
+        \\                <div class="stat-card">
+        \\                    <div class="kpi-label">Total Media</div>
+        \\                    <div class="kpi-value" id="kpi-total">0</div>
+        \\                    <div class="kpi-sub" id="kpi-media-split">0 photos · 0 videos</div>
+        \\                </div>
+        \\                <div class="stat-card">
+        \\                    <div class="kpi-label">Storage Used</div>
+        \\                    <div class="kpi-value" id="kpi-storage">0 B</div>
+        \\                    <div class="kpi-sub" id="kpi-storage-sub">Originals + cache + DB</div>
+        \\                </div>
+        \\                <div class="stat-card">
+        \\                    <div class="kpi-label">Albums</div>
+        \\                    <div class="kpi-value" id="kpi-albums">0</div>
+        \\                    <div class="kpi-sub">Across all users</div>
+        \\                </div>
+        \\                <div class="stat-card">
+        \\                    <div class="kpi-label">Users</div>
+        \\                    <div class="kpi-value" id="kpi-users">0</div>
+        \\                    <div class="kpi-sub" id="kpi-years-span">—</div>
+        \\                </div>
+        \\            </section>
+        \\
+        \\            <section class="stat-card stats-section">
+        \\                <h2>Storage Usage</h2>
+        \\                <div class="stacked-bar" id="storage-bar" role="img" aria-label="Storage breakdown"></div>
+        \\                <div class="legend-grid" id="storage-legend"></div>
+        \\                <div class="disk-divider" id="disk-section" hidden>
+        \\                    <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; flex-wrap: wrap; gap: 8px;">
+        \\                        <strong style="font-size: 0.92rem;">Originals Filesystem Capacity</strong>
+        \\                        <span id="disk-summary" style="font-size: 0.85rem; color: var(--md-sys-color-on-surface-variant);"></span>
+        \\                    </div>
+        \\                    <div class="stacked-bar" id="disk-bar" style="margin-bottom: 0;"></div>
+        \\                </div>
+        \\            </section>
+        \\
+        \\            <section class="stat-card stats-section">
+        \\                <h2>Distribution by Year</h2>
+        \\                <div class="chart-legend">
+        \\                    <span><i class="legend-dot seg-originals"></i> Photos</span>
+        \\                    <span><i class="legend-dot seg-cache"></i> Videos</span>
+        \\                </div>
+        \\                <div class="year-chart" id="year-chart"></div>
+        \\            </section>
+        \\
+        \\            <section class="stat-card stats-section">
+        \\                <h2>Per-User Breakdown</h2>
+        \\                <div class="stats-table-wrap">
+        \\                    <table class="stats-table">
+        \\                        <thead>
+        \\                            <tr>
+        \\                                <th>User</th>
+        \\                                <th class="num">Photos</th>
+        \\                                <th class="num">Videos</th>
+        \\                                <th class="num">Albums</th>
+        \\                                <th class="num">Originals Size</th>
+        \\                            </tr>
+        \\                        </thead>
+        \\                        <tbody id="users-stats-body"></tbody>
+        \\                    </table>
+        \\                </div>
+        \\            </section>
+        \\
+        \\            <div class="stats-two-col">
+        \\                <section class="stat-card">
+        \\                    <h2>Formats</h2>
+        \\                    <div class="mini-list" id="formats-list"></div>
+        \\                </section>
+        \\                <section class="stat-card">
+        \\                    <h2>Top Cameras</h2>
+        \\                    <div class="mini-list" id="cameras-list"></div>
+        \\                </section>
+        \\            </div>
+        \\        </div>
+        \\    </main>
+        \\
+        \\    <script src="/js/core.js" defer></script>
+        \\    <script src="/js/stats.js" defer></script>
         \\</body>
         \\</html>
         \\

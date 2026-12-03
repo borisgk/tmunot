@@ -4,9 +4,18 @@ const config_mod = @import("../config.zig");
 const refresh_mod = @import("../processor/refresh.zig");
 const regenerate_mod = @import("../processor/regenerate.zig");
 const migrate_storage = @import("../processor/migrate_storage.zig");
+const stats_mod = @import("stats.zig");
 
 pub fn handleAdminApi(req: *std.http.Server.Request, io: std.Io, req_alloc: std.mem.Allocator, auth_ctx: *auth.AuthContext, config: config_mod.Config, username: []const u8) !void {
     const target = req.head.target;
+
+    // GET /api/admin/stats (?refresh=1 optional)
+    if (req.head.method == .GET and (std.mem.eql(u8, target, "/api/admin/stats") or std.mem.startsWith(u8, target, "/api/admin/stats?"))) {
+        const force_refresh = std.mem.indexOf(u8, target, "refresh=1") != null or
+            std.mem.indexOf(u8, target, "refresh=true") != null;
+        try stats_mod.handleGetAdminStats(req, io, req_alloc, auth_ctx, config, force_refresh);
+        return;
+    }
 
     // POST /api/admin/refresh-metadata
     if (req.head.method == .POST and std.mem.eql(u8, target, "/api/admin/refresh-metadata")) {

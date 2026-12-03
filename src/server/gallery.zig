@@ -14,6 +14,7 @@ pub const generateLoginHtml = render.generateLoginHtml;
 pub const UploadAlbumTarget = render.UploadAlbumTarget;
 pub const generateUploadHtml = render.generateUploadHtml;
 pub const generateUsersHtml = render.generateUsersHtml;
+pub const generateAdminStatsHtml = render.generateAdminStatsHtml;
 
 // api.zig
 pub const handleCreateAlbum = api.handleCreateAlbum;

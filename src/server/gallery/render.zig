@@ -372,6 +372,17 @@ pub fn generateUsersHtml(allocator: std.mem.Allocator) ![]u8 {
     return try aw.toOwnedSlice();
 }
 
+pub fn generateAdminStatsHtml(allocator: std.mem.Allocator) ![]u8 {
+    _ = allocator;
+    var aw = std.Io.Writer.Allocating.init(std.heap.page_allocator);
+    errdefer aw.deinit();
+    const writer = &aw.writer;
+
+    try templates.renderAdminStatsHtml(writer);
+
+    return try aw.toOwnedSlice();
+}
+
 fn makeTestPhoto(uuid: []const u8, date: []const u8, w: i32, h: i32) db.PhotoRecord {
     return .{
         .uuid = uuid,

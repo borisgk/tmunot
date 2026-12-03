@@ -393,6 +393,12 @@ pub fn serveStaticFile(allocator: std.mem.Allocator, req: *std.http.Server.Reque
             });
             return true;
         }
+        if (std.mem.eql(u8, target, "/js/stats.js")) {
+            try req.respond(@embedFile("../../stats.js"), .{
+                .extra_headers = &.{ .{ .name = "Content-Type", .value = "application/javascript" }, .{ .name = "Cache-Control", .value = "no-cache" } },
+            });
+            return true;
+        }
         if (std.mem.eql(u8, target, "/css/styles.css")) {
             try req.respond(@embedFile("../../styles.css"), .{
                 .extra_headers = &.{ .{ .name = "Content-Type", .value = "text/css" }, .{ .name = "Cache-Control", .value = "no-cache" } },

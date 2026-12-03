@@ -42,6 +42,9 @@ pub const updatePhotoDate = photos.updatePhotoDate;
 pub const updatePhotoStorageMeta = photos.updatePhotoStorageMeta;
 pub const bumpPhotoVersion = photos.bumpPhotoVersion;
 pub const getPhotoDate = photos.getPhotoDate;
+pub const YearCount = photos.YearCount;
+pub const UserDbSummary = photos.UserDbSummary;
+pub const collectUserStats = photos.collectUserStats;
 
 // From albums
 pub const AlbumRecord = albums.AlbumRecord;

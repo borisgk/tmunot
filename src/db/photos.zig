@@ -1,5 +1,6 @@
 const std = @import("std");
 const core = @import("core.zig");
+const storage = @import("../storage.zig");
 
 pub const PhotoRecord = struct {
     uuid: []const u8,
@@ -683,4 +684,90 @@ pub fn bumpPhotoVersion(username: []const u8, uuid: []const u8, new_version: i64
     try std.json.Stringify.value(updated, .{ .emit_null_optional_fields = false }, &aw.writer);
 
     try store.commitWalAndApplyLocked(core.COL_PHOTOS, .update, aw.written());
+}
+
+pub const YearCount = struct {
+    photos: u64 = 0,
+    videos: u64 = 0,
+};
+
+pub const UserDbSummary = struct {
+    photos: u64 = 0,
+    videos: u64 = 0,
+    albums: u64 = 0,
+};
+
+/// Fast read-locked in-memory aggregation of a user's photos, videos, albums,
+/// year distribution, extensions, and camera models. Keys inserted into the maps
+/// are duped into `allocator` (expected to be an arena).
+pub fn collectUserStats(
+    username: []const u8,
+    allocator: std.mem.Allocator,
+    year_map: *std.StringHashMap(YearCount),
+    ext_map: *std.StringHashMap(u64),
+    camera_map: *std.StringHashMap(u64),
+) !UserDbSummary {
+    const store = try core.getStore(username);
+    store.engine.readLock();
+    defer store.engine.readUnlock();
+
+    var summary: UserDbSummary = .{};
+
+    var photo_it = store.photos.valueIterator();
+    while (photo_it.next()) |p| {
+        const is_video = storage.isVideoExtension(p.extension);
+        if (is_video) {
+            summary.videos += 1;
+        } else {
+            summary.photos += 1;
+        }
+
+        const yr = if (p.year.len > 0) p.year else "Unknown";
+        const y_gop = try year_map.getOrPut(yr);
+        if (!y_gop.found_existing) {
+            y_gop.key_ptr.* = try allocator.dupe(u8, yr);
+            y_gop.value_ptr.* = .{};
+        }
+        if (is_video) {
+            y_gop.value_ptr.videos += 1;
+        } else {
+            y_gop.value_ptr.photos += 1;
+        }
+
+        var ext_buf: [16]u8 = undefined;
+        const ext_len = @min(p.extension.len, ext_buf.len);
+        for (p.extension[0..ext_len], 0..) |c, i| {
+            ext_buf[i] = std.ascii.toLower(c);
+        }
+        const ext_lower = if (ext_len > 0) ext_buf[0..ext_len] else "unknown";
+        const e_gop = try ext_map.getOrPut(ext_lower);
+        if (!e_gop.found_existing) {
+            e_gop.key_ptr.* = try allocator.dupe(u8, ext_lower);
+            e_gop.value_ptr.* = 0;
+        }
+        e_gop.value_ptr.* += 1;
+    }
+
+    var exif_it = store.photo_exif.valueIterator();
+    while (exif_it.next()) |e| {
+        if (e.Model) |raw_model| {
+            const trimmed = std.mem.trim(u8, raw_model, " \t\r\n\x00");
+            if (trimmed.len == 0) continue;
+            const c_gop = try camera_map.getOrPut(trimmed);
+            if (!c_gop.found_existing) {
+                c_gop.key_ptr.* = try allocator.dupe(u8, trimmed);
+                c_gop.value_ptr.* = 0;
+            }
+            c_gop.value_ptr.* += 1;
+        }
+    }
+
+    var alb_it = store.albums.valueIterator();
+    while (alb_it.next()) |a| {
+        if (std.mem.eql(u8, a.username, username)) {
+            summary.albums += 1;
+        }
+    }
+
+    return summary;
 }
